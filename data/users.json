@@ -1,0 +1,35 @@
+{
+  "6282342067571@s.whatsapp.net": {
+    "name": "Root Admin (Developer 7A)",
+    "role": "root_admin",
+    "vipType": "none",
+    "vipExpiredAt": null,
+    "points": 0,
+    "customAiLimit": 0,
+    "aiUsedToday": 0,
+    "isBanned": false,
+    "createdAt": "2026-11-24T12:36:20.224Z"
+  },
+  "6282143856964@s.whatsapp.net": {
+    "name": "Operational Admin (opmin)",
+    "role": "operational_admin",
+    "vipType": "none",
+    "vipExpiredAt": null,
+    "points": 0,
+    "customAiLimit": 0,
+    "aiUsedToday": 0,
+    "isBanned": false,
+    "createdAt": "2026-11-24T12:36:20.225Z"
+  },
+  "195855541919984@lid": {
+    "name": "KiddosTech",
+    "role": "root_admin",
+    "vipType": "none",
+    "vipExpiredAt": null,
+    "points": 0,
+    "customAiLimit": 0,
+    "aiUsedToday": 2,
+    "isBanned": false,
+    "createdAt": "2026-11-24T13:26:40.457Z"
+  }
+}
