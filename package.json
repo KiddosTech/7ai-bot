@@ -5,11 +5,13 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "clean-auth": "node -e \"import('fs').then(fs => fs.promises.rm('./baileys_auth', { recursive: true, force: true }).then(() => console.log('Folder baileys_auth berhasil dibersihkan! Silakan jalankan npm start untuk scan QR baru.')))\""
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.12",
     "dotenv": "^16.4.7",
+    "node-cache": "^5.1.2",
     "node-cron": "^3.0.3",
     "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0",

@@ -31,5 +31,16 @@
     "aiUsedToday": 2,
     "isBanned": false,
     "createdAt": "2026-11-24T13:26:40.457Z"
+  },
+  "57677518491856@lid": {
+    "name": "𝙑𝙞𝙘𝙝🪖💤",
+    "role": "operational_admin",
+    "vipType": "none",
+    "vipExpiredAt": null,
+    "points": 0,
+    "customAiLimit": 0,
+    "aiUsedToday": 0,
+    "isBanned": false,
+    "createdAt": "2026-11-24T14:17:19.422Z"
   }
 }

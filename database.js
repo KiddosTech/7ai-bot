@@ -66,10 +66,21 @@ async function safeReadJson(filePath, fallback) {
   }
 }
 
+export const DEFAULT_GROUP_SETTINGS = {
+  antiSpam: true,
+  antiLink: true,
+  welcomeMsg: true,
+  gameMode: true,
+  aiMode: true,
+  autoRead: false,
+  groupGuard: true,
+  maxWarns: 3
+};
+
 // Clean Default Configurations without dummy templates
 const DEFAULT_CONFIG = {
-  registeredGroups: [], // Multi-Group Support
-  targetGroupId: null, // Legacy compatibility
+  registeredGroups: [],
+  targetGroupId: null,
   authenticatedAdmins: [
     CONFIG.ADMINS.ROOT_ADMIN_JID,
     CONFIG.ADMINS.OPERATIONAL_ADMIN_JID
@@ -81,6 +92,11 @@ const DEFAULT_CONFIG = {
     date: '',
     records: {}
   },
+  settings: { ...DEFAULT_GROUP_SETTINGS },
+  groupSettings: {}, // chatId -> { ...settings }
+  warnings: {}, // `${chatId}_${jid}` -> count
+  afk: {}, // jid -> { reason, time }
+  reminders: [], // [ { id, jid, chatId, message, dueAt } ]
   pendingBroadcasts: {}
 };
 
@@ -106,8 +122,23 @@ export async function initDatabase() {
   if (!config.absensi) {
     config.absensi = { date: '', records: {} };
   }
+  if (!config.settings) {
+    config.settings = { ...DEFAULT_GROUP_SETTINGS };
+  }
+  if (!config.groupSettings) {
+    config.groupSettings = {};
+  }
+  if (!config.warnings) {
+    config.warnings = {};
+  }
+  if (!config.afk) {
+    config.afk = {};
+  }
+  if (!config.reminders) {
+    config.reminders = [];
+  }
 
-  // Clear dummy templates if they still exist from earlier versions
+  // Clear dummy templates if present
   if (config.jadwal && config.jadwal.includes("Upacara Bendera")) {
     config.jadwal = DEFAULT_CONFIG.jadwal;
   }
@@ -123,7 +154,6 @@ export async function initDatabase() {
   // Ensure users.json exists with pre-seeded designated admins
   const users = await safeReadJson(CONFIG.PATHS.USERS_FILE, {});
 
-  // Pre-seed Root Admin (0 earned points by default for fair leaderboard)
   if (!users[CONFIG.ADMINS.ROOT_ADMIN_JID]) {
     users[CONFIG.ADMINS.ROOT_ADMIN_JID] = {
       name: CONFIG.ADMINS.ROOT_ADMIN_NAME,
@@ -139,11 +169,10 @@ export async function initDatabase() {
   } else {
     users[CONFIG.ADMINS.ROOT_ADMIN_JID].role = CONFIG.ROLES.ROOT_ADMIN;
     if (users[CONFIG.ADMINS.ROOT_ADMIN_JID].points === 9999) {
-      users[CONFIG.ADMINS.ROOT_ADMIN_JID].points = 0; // Reset dummy 9999 points
+      users[CONFIG.ADMINS.ROOT_ADMIN_JID].points = 0;
     }
   }
 
-  // Pre-seed Operational Admin
   if (!users[CONFIG.ADMINS.OPERATIONAL_ADMIN_JID]) {
     users[CONFIG.ADMINS.OPERATIONAL_ADMIN_JID] = {
       name: CONFIG.ADMINS.OPERATIONAL_ADMIN_NAME,
@@ -159,7 +188,7 @@ export async function initDatabase() {
   } else {
     users[CONFIG.ADMINS.OPERATIONAL_ADMIN_JID].role = CONFIG.ROLES.OPERATIONAL_ADMIN;
     if (users[CONFIG.ADMINS.OPERATIONAL_ADMIN_JID].points === 9999) {
-      users[CONFIG.ADMINS.OPERATIONAL_ADMIN_JID].points = 0; // Reset dummy 9999 points
+      users[CONFIG.ADMINS.OPERATIONAL_ADMIN_JID].points = 0;
     }
   }
 
@@ -182,6 +211,124 @@ export async function updateConfig(patch) {
   const updated = { ...current, ...patch };
   await atomicWriteJson(CONFIG.PATHS.CONFIG_FILE, updated);
   return updated;
+}
+
+/**
+ * Get Settings for a chat/group (falls back to global settings)
+ */
+export async function getChatSettings(chatId) {
+  const config = await getConfig();
+  const globalSet = config.settings || DEFAULT_GROUP_SETTINGS;
+  const custom = config.groupSettings?.[chatId] || {};
+  return { ...globalSet, ...custom };
+}
+
+/**
+ * Update Settings for a chat/group
+ */
+export async function updateChatSettings(chatId, patch) {
+  const config = await getConfig();
+  if (!config.groupSettings) config.groupSettings = {};
+  const current = config.groupSettings[chatId] || { ...DEFAULT_GROUP_SETTINGS };
+  config.groupSettings[chatId] = { ...current, ...patch };
+  await updateConfig({ groupSettings: config.groupSettings });
+  return config.groupSettings[chatId];
+}
+
+/**
+ * Update Global Settings
+ */
+export async function updateGlobalSettings(patch) {
+  const config = await getConfig();
+  config.settings = { ...(config.settings || DEFAULT_GROUP_SETTINGS), ...patch };
+  await updateConfig({ settings: config.settings });
+  return config.settings;
+}
+
+/**
+ * Anti-Spam Warning System
+ */
+export async function addWarning(chatId, jid) {
+  const config = await getConfig();
+  if (!config.warnings) config.warnings = {};
+  const key = `${chatId}_${jid}`;
+  config.warnings[key] = (config.warnings[key] || 0) + 1;
+  await updateConfig({ warnings: config.warnings });
+  return config.warnings[key];
+}
+
+export async function getWarnings(chatId, jid) {
+  const config = await getConfig();
+  const key = `${chatId}_${jid}`;
+  return config.warnings?.[key] || 0;
+}
+
+export async function resetWarnings(chatId, jid) {
+  const config = await getConfig();
+  if (!config.warnings) return;
+  const key = `${chatId}_${jid}`;
+  delete config.warnings[key];
+  await updateConfig({ warnings: config.warnings });
+}
+
+/**
+ * AFK System
+ */
+export async function setUserAfk(jid, reason = "Sedang tidak aktif") {
+  const config = await getConfig();
+  if (!config.afk) config.afk = {};
+  config.afk[jid] = {
+    reason,
+    time: Date.now()
+  };
+  await updateConfig({ afk: config.afk });
+  return config.afk[jid];
+}
+
+export async function getUserAfk(jid) {
+  const config = await getConfig();
+  return config.afk?.[jid] || null;
+}
+
+export async function clearUserAfk(jid) {
+  const config = await getConfig();
+  if (config.afk && config.afk[jid]) {
+    const prev = config.afk[jid];
+    delete config.afk[jid];
+    await updateConfig({ afk: config.afk });
+    return prev;
+  }
+  return null;
+}
+
+/**
+ * Reminder / Agenda System
+ */
+export async function addReminder(jid, chatId, message, dueAt) {
+  const config = await getConfig();
+  if (!config.reminders) config.reminders = [];
+  const reminderItem = {
+    id: "REM-" + Date.now().toString(36),
+    jid,
+    chatId,
+    message,
+    dueAt
+  };
+  config.reminders.push(reminderItem);
+  await updateConfig({ reminders: config.reminders });
+  return reminderItem;
+}
+
+export async function checkDueReminders() {
+  const config = await getConfig();
+  if (!config.reminders || config.reminders.length === 0) return [];
+  const now = Date.now();
+  const due = config.reminders.filter(r => r.dueAt <= now);
+  const remaining = config.reminders.filter(r => r.dueAt > now);
+  if (due.length > 0) {
+    await updateConfig({ reminders: remaining });
+  }
+  return due;
 }
 
 /**
@@ -320,7 +467,6 @@ export async function isUserOfficerOrAdmin(jid) {
 export async function getUserMaxAiLimit(jid) {
   const user = await getUser(jid);
   
-  // Admins have Unlimited
   if (
     user.role === CONFIG.ROLES.ROOT_ADMIN ||
     user.role === CONFIG.ROLES.SUPERVISOR_ADMIN ||
@@ -331,28 +477,24 @@ export async function getUserMaxAiLimit(jid) {
     return Infinity;
   }
 
-  // Officers have 40 limit
   if (user.role === CONFIG.ROLES.OFFICER) {
-    return CONFIG.AI_LIMITS.officer; // 40
+    return CONFIG.AI_LIMITS.officer;
   }
 
-  // VIP Fast-Track has 25 limit
   if (user.vipType === CONFIG.VIP_TYPES.FAST_TRACK) {
     if (user.vipExpiredAt && Date.now() > user.vipExpiredAt) {
       await updateUser(jid, { vipType: CONFIG.VIP_TYPES.NONE, vipExpiredAt: null });
-      return CONFIG.AI_LIMITS.member; // 5
+      return CONFIG.AI_LIMITS.member;
     }
-    return CONFIG.AI_LIMITS.vip_fast_track; // 25
+    return CONFIG.AI_LIMITS.vip_fast_track;
   }
 
-  // Real VIP has dynamic limit
   if (user.vipType === CONFIG.VIP_TYPES.REAL_VIP) {
     const minLimit = CONFIG.VIP_CONFIG.REAL_VIP.MIN_DAILY_LIMIT;
     return Math.max(minLimit, user.customAiLimit || minLimit);
   }
 
-  // Regular Member
-  return CONFIG.AI_LIMITS.member; // 5
+  return CONFIG.AI_LIMITS.member;
 }
 
 /**
@@ -459,7 +601,7 @@ export async function getAttendance() {
 }
 
 /**
- * Reset today's attendance (Officer / Admin)
+ * Reset today's attendance
  */
 export async function resetAttendance() {
   const today = new Intl.DateTimeFormat('id-ID', {
@@ -492,7 +634,6 @@ export async function resetDailyLimits() {
     user.aiUsedToday = 0;
     result.totalReset++;
 
-    // 1. Check Fast-Track Expiry
     if (user.vipType === CONFIG.VIP_TYPES.FAST_TRACK) {
       if (user.vipExpiredAt && now >= user.vipExpiredAt) {
         user.vipType = CONFIG.VIP_TYPES.NONE;
@@ -501,9 +642,8 @@ export async function resetDailyLimits() {
       }
     }
 
-    // 2. Check Real VIP Maintenance
     if (user.vipType === CONFIG.VIP_TYPES.REAL_VIP) {
-      const dailyCost = CONFIG.VIP_CONFIG.REAL_VIP.DAILY_MAINTENANCE_POINTS; // 50
+      const dailyCost = CONFIG.VIP_CONFIG.REAL_VIP.DAILY_MAINTENANCE_POINTS;
       if ((user.points || 0) < dailyCost) {
         user.vipType = CONFIG.VIP_TYPES.NONE;
         user.customAiLimit = 0;
