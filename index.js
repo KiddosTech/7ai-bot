@@ -21,6 +21,17 @@ import qrcodeTerminal from 'qrcode-terminal';
 import cron from 'node-cron';
 import sharp from 'sharp';
 import NodeCache from 'node-cache';
+import ffmpegStatic from 'ffmpeg-static';
+import ffmpeg from 'fluent-ffmpeg';
+import { promisify } from 'util';
+import { exec } from 'child_process';
+import { tmpdir } from 'os';
+import { randomBytes } from 'crypto';
+import { writeFile, readFile, unlink } from 'fs/promises';
+import { existsSync } from 'fs';
+
+ffmpeg.setFfmpegPath(ffmpegStatic);
+const execAsync = promisify(exec);
 
 import { CONFIG } from './config.js';
 import * as db from './database.js';
@@ -709,7 +720,12 @@ Halo, *${pushName}*! 👋
 • \`!motivasi\` : Kata mutiara penyemangat
 
 🎨 *MEDIA*
-• \`!sticker\` / \`!s\` : Buat stiker dari gambar
+• \`!sticker\` / \`!s\` : Buat stiker gambar/GIF/video (Watermark: KaProject Labs & 7AI)
+
+🎭 *MOOD TRACKER*
+• \`!mood <perasaan> [catatan]\` : Catat mood harianmu
+• \`!moodlog\` : Riwayat 10 catatan mood terakhir
+• \`!moodsummary\` : Statistik & grafik mood 7 hari
 
 🎮 *MINI-GAME & KESERUAN*
 • \`!kuis\` : Kuis pelajaran SMP (+10 Poin)
@@ -786,50 +802,263 @@ ${CONFIG.COPYRIGHT.TEXT}`;
         }
 
         // ----------------------------------------------------------
-        // STICKER MAKER
+        // STICKER MAKER (Static + Animated + Watermark)
+        // !sticker / !s / !stiker  - reply image, GIF, or video
         // ----------------------------------------------------------
         case 'sticker':
         case 's':
         case 'stiker': {
-          const isDirectImage = msg.message?.imageMessage;
-          const isQuotedImage = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
+          const isDirectImage   = msg.message?.imageMessage;
+          const isDirectVideo   = msg.message?.videoMessage;
+          const isDirectGif     = isDirectImage && msg.message.imageMessage?.gifPlayback;
+          const quotedCtx       = msg.message?.extendedTextMessage?.contextInfo;
+          const isQuotedImage   = quotedCtx?.quotedMessage?.imageMessage;
+          const isQuotedVideo   = quotedCtx?.quotedMessage?.videoMessage;
 
-          if (!isDirectImage && !isQuotedImage) {
+          const hasMedia = isDirectImage || isDirectVideo || isQuotedImage || isQuotedVideo;
+
+          if (!hasMedia) {
             await sock.sendMessage(chatId, {
-              text: `⚠️ *Format Salah!*\nKirim gambar dengan caption \`!sticker\` atau balas (reply) gambar dengan \`!sticker\`!`
+              text: `⚠️ *Format Salah!*\n\nKirim atau reply:\n• 🖼️ Gambar → stiker statis\n• 🎞️ GIF → stiker bergerak\n• 🎬 Video (maks 10 detik) → stiker bergerak\n\nContoh: kirim gambar/gif/video dengan caption \`!sticker\``
             }, { quoted: msg });
             return;
           }
 
           try {
-            await sock.sendMessage(chatId, { text: `⏳ Mengonversi gambar menjadi stiker...` }, { quoted: msg });
+            await sock.sendMessage(chatId, { text: `⏳ Memproses stiker dengan watermark *KaProject Labs | 7AI*...` }, { quoted: msg });
 
+            // Build target message for download
             let targetMessage = msg;
-            if (isQuotedImage) {
+            if (isQuotedImage || isQuotedVideo) {
               targetMessage = {
                 key: {
                   remoteJid: chatId,
-                  id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-                  participant: msg.message.extendedTextMessage.contextInfo.participant
+                  id: quotedCtx.stanzaId,
+                  participant: quotedCtx.participant
                 },
-                message: msg.message.extendedTextMessage.contextInfo.quotedMessage
+                message: quotedCtx.quotedMessage
               };
             }
 
             const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {},
               { logger, reuploadRequest: sock.updateMediaMessage });
 
-            const webpSticker = await sharp(mediaBuffer)
-              .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-              .webp({ quality: 80 })
-              .toBuffer();
+            // ── Watermark SVG helper (bottom-right overlay) ──
+            const makeWatermarkSvg = (w, h) => {
+              const fontSize = Math.max(14, Math.round(w * 0.055));
+              const pad = Math.round(w * 0.025);
+              const lineH = fontSize + 4;
+              const totalH = lineH * 2 + pad;
+              return Buffer.from(`<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">
+                <rect x="${pad}" y="${h - totalH - pad}" width="${w - pad * 2}" height="${totalH}" rx="6" ry="6" fill="rgba(0,0,0,0.45)"/>
+                <text x="${w / 2}" y="${h - totalH - pad + lineH}" font-family="sans-serif" font-size="${fontSize}" fill="white" fill-opacity="0.9" text-anchor="middle" font-weight="bold">KaProject Labs</text>
+                <text x="${w / 2}" y="${h - totalH - pad + lineH * 2}" font-family="sans-serif" font-size="${Math.round(fontSize * 0.85)}" fill="white" fill-opacity="0.75" text-anchor="middle">7AI</text>
+              </svg>`);
+            };
 
-            await sock.sendMessage(chatId, { sticker: webpSticker }, { quoted: msg });
-            console.log(`🎨 [STICKER] Berhasil untuk ${pushName} (${senderPhone})`);
+            const isAnimated = isDirectGif ||
+              (isDirectVideo) ||
+              (isQuotedVideo) ||
+              (isQuotedImage && quotedCtx?.quotedMessage?.imageMessage?.gifPlayback);
+
+            let stickerBuffer;
+
+            if (isAnimated) {
+              // ── ANIMATED path: use ffmpeg ──
+              const tmpId   = randomBytes(6).toString('hex');
+              const tmpIn   = `${tmpdir()}\\7ai_in_${tmpId}`;
+              const tmpOut  = `${tmpdir()}\\7ai_out_${tmpId}.webp`;
+
+              // Detect extension
+              const mimeType = (isDirectVideo || isQuotedVideo)
+                ? (msg.message?.videoMessage?.mimetype || targetMessage.message?.videoMessage?.mimetype || 'video/mp4')
+                : 'image/gif';
+              const ext = mimeType.includes('webm') ? '.webm' : mimeType.includes('gif') ? '.gif' : '.mp4';
+              const tmpInFull = tmpIn + ext;
+
+              await writeFile(tmpInFull, mediaBuffer);
+
+              await new Promise((resolve, reject) => {
+                ffmpeg(tmpInFull)
+                  .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
+                  .outputOptions([
+                    '-vcodec', 'libwebp',
+                    '-vf', "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,drawtext=text='KaProject Labs | 7AI':fontsize=22:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5:x=(w-text_w)/2:y=h-th-16",
+                    '-loop', '0',
+                    '-preset', 'default',
+                    '-an',
+                    '-vsync', '0',
+                    '-s', '512:512'
+                  ])
+                  .output(tmpOut)
+                  .on('end', resolve)
+                  .on('error', reject)
+                  .run();
+              });
+
+              stickerBuffer = await readFile(tmpOut);
+
+              // Cleanup temp files
+              try { await unlink(tmpInFull); } catch {}
+              try { await unlink(tmpOut); } catch {}
+
+              await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
+              console.log(`🎞️ [STICKER-ANIM] Berhasil (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName}`);
+
+            } else {
+              // ── STATIC path: use sharp + SVG watermark ──
+              const { width, height } = await sharp(mediaBuffer).metadata();
+              const w = width || 512;
+              const h = height || 512;
+              const wmSvg = makeWatermarkSvg(w, h);
+
+              stickerBuffer = await sharp(mediaBuffer)
+                .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+                .composite([{ input: wmSvg, gravity: 'south' }])
+                .webp({ quality: 80 })
+                .toBuffer();
+
+              await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
+              console.log(`🎨 [STICKER] Berhasil (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
+            }
+
           } catch (err) {
             console.error(`[STICKER ERROR]`, err);
             await sock.sendMessage(chatId, { text: `❌ Gagal membuat stiker: ${err.message}` }, { quoted: msg });
           }
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // MOOD TRACKER  !mood <emoji/kata> [catatan]
+        // !moodlog  - lihat riwayat mood hari ini
+        // !moodsummary - ringkasan mood seminggu
+        // ----------------------------------------------------------
+        case 'mood': {
+          const MOOD_MAP = {
+            'senang':    { emoji: '😄', label: 'Senang',     score: 5 },
+            'happy':     { emoji: '😄', label: 'Senang',     score: 5 },
+            'bahagia':   { emoji: '😊', label: 'Bahagia',    score: 5 },
+            'semangat':  { emoji: '🔥', label: 'Semangat',   score: 5 },
+            'biasa':     { emoji: '😐', label: 'Biasa Aja',  score: 3 },
+            'oke':       { emoji: '🙂', label: 'Oke',        score: 3 },
+            'bosan':     { emoji: '😑', label: 'Bosan',      score: 2 },
+            'lelah':     { emoji: '😴', label: 'Lelah',      score: 2 },
+            'capek':     { emoji: '😮‍💨', label: 'Capek',   score: 2 },
+            'sedih':     { emoji: '😢', label: 'Sedih',      score: 1 },
+            'sad':       { emoji: '😢', label: 'Sedih',      score: 1 },
+            'marah':     { emoji: '😡', label: 'Marah',      score: 1 },
+            'stress':    { emoji: '😤', label: 'Stress',     score: 1 },
+            'takut':     { emoji: '😨', label: 'Takut',      score: 2 },
+            'kecewa':    { emoji: '😞', label: 'Kecewa',     score: 1 },
+            'excited':   { emoji: '🤩', label: 'Excited',    score: 5 },
+            'bangga':    { emoji: '🥹', label: 'Bangga',     score: 5 },
+          };
+
+          const moodKey  = args[0]?.toLowerCase();
+          const note     = args.slice(1).join(' ');
+          const moodInfo = MOOD_MAP[moodKey];
+
+          if (!moodKey || !moodInfo) {
+            const list = Object.entries(MOOD_MAP).map(([k,v]) => `${v.emoji} \`${k}\``).join('  ');
+            await sock.sendMessage(chatId, {
+              text: `🎭 *MOOD TRACKER*\n\nCatat perasaanmu sekarang!\nFormat: \`!mood <perasaan> [catatan opsional]\`\n\n📋 *Pilihan Mood:*\n${list}\n\n📝 Contoh:\n• \`!mood senang Dapat nilai 100!\`\n• \`!mood lelah PR banyak banget\`\n\n📊 Lihat riwayat: \`!moodlog\`\n📈 Ringkasan seminggu: \`!moodsummary\``
+            }, { quoted: msg });
+            break;
+          }
+
+          const cfg = await db.getConfig();
+          if (!cfg.moodLogs) cfg.moodLogs = {};
+          if (!cfg.moodLogs[senderJid]) cfg.moodLogs[senderJid] = [];
+
+          const entry = {
+            timestamp: Date.now(),
+            mood:      moodInfo.label,
+            emoji:     moodInfo.emoji,
+            score:     moodInfo.score,
+            note:      note || null
+          };
+          cfg.moodLogs[senderJid].push(entry);
+
+          // Keep last 50 entries per user
+          if (cfg.moodLogs[senderJid].length > 50) {
+            cfg.moodLogs[senderJid] = cfg.moodLogs[senderJid].slice(-50);
+          }
+          await db.updateConfig({ moodLogs: cfg.moodLogs });
+
+          const responses = {
+            5: [`Wah, keren! Semoga terus semangat ya! 💪`, `Mantap! Mood bagus bikin hari makin produktif 🌟`, `Yes! Terus jaga energi positif itu! ✨`],
+            3: [`Oke-oke, santai dulu aja! 😎`, `Normal itu juga bagus kok, tetap jalani hari dengan penuh! 🙂`],
+            2: [`Istirahat sebentar boleh, nanti balik lagi lebih segar 😴`, `Eh, cape-cape gini juga wajar. Semangat ya! 💪`],
+            1: [`Semangat! Semua masalah pasti ada solusinya 🌈`, `Sabar ya, 7AI selalu ada buat dengerin! 🤗`, `Tenang, habis hujan pasti ada pelangi ✨`]
+          };
+          const rArr = responses[moodInfo.score] || responses[3];
+          const randomResp = rArr[Math.floor(Math.random() * rArr.length)];
+
+          await sock.sendMessage(chatId, {
+            text: `${moodInfo.emoji} *Mood tercatat!*\n\n👤 *${pushName}*\n🎭 Perasaan: *${moodInfo.label}*\n⭐ Skor: *${moodInfo.score}/5*${note ? `\n📝 Catatan: _${note}_` : ''}\n🕐 Waktu: *${formatJakartaTime()}*\n\n💬 ${randomResp}\n\n_Ketik \`!moodlog\` untuk lihat riwayat_`
+          }, { quoted: msg });
+          console.log(`🎭 [MOOD] ${pushName} → ${moodInfo.label} (${moodInfo.score}/5)`);
+          break;
+        }
+
+        case 'moodlog': {
+          const cfg = await db.getConfig();
+          const logs = cfg.moodLogs?.[senderJid] || [];
+
+          if (logs.length === 0) {
+            await sock.sendMessage(chatId, {
+              text: `📋 *MOOD LOG*\n\nKamu belum pernah mencatat mood!\nKetik \`!mood <perasaan>\` untuk mulai.`
+            }, { quoted: msg });
+            break;
+          }
+
+          // Last 10 entries
+          const recent = logs.slice(-10).reverse();
+          const lines = recent.map((e, i) => {
+            const d = new Date(e.timestamp).toLocaleString('id-ID', { timeZone: CONFIG.BOT.TIMEZONE, dateStyle: 'short', timeStyle: 'short' });
+            return `${i + 1}. ${e.emoji} *${e.mood}* (${e.score}/5)${e.note ? ` — _${e.note}_` : ''}\n   🕐 ${d}`;
+          }).join('\n\n');
+
+          await sock.sendMessage(chatId, {
+            text: `📋 *MOOD LOG — ${pushName}*\n_(10 catatan terakhir)_\n\n${lines}\n\n📈 Ringkasan seminggu: \`!moodsummary\``
+          }, { quoted: msg });
+          break;
+        }
+
+        case 'moodsummary': {
+          const cfg = await db.getConfig();
+          const logs = cfg.moodLogs?.[senderJid] || [];
+
+          if (logs.length === 0) {
+            await sock.sendMessage(chatId, {
+              text: `📊 Belum ada data mood. Ketik \`!mood <perasaan>\` untuk mulai!`
+            }, { quoted: msg });
+            break;
+          }
+
+          const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+          const weekLogs = logs.filter(e => e.timestamp >= weekAgo);
+          if (weekLogs.length === 0) {
+            await sock.sendMessage(chatId, { text: `📊 Belum ada mood log dalam 7 hari terakhir.` }, { quoted: msg });
+            break;
+          }
+
+          const avg = (weekLogs.reduce((s, e) => s + e.score, 0) / weekLogs.length).toFixed(1);
+          const freq = {};
+          weekLogs.forEach(e => { freq[e.mood] = (freq[e.mood] || 0) + 1; });
+          const sorted = Object.entries(freq).sort((a, b) => b[1] - a[1]);
+          const topMoods = sorted.slice(0, 3).map(([m, c]) => `• ${m}: ${c}x`).join('\n');
+
+          const bar = ['😤', '😕', '😐', '🙂', '😄'];
+          const barEmoji = bar[Math.round(parseFloat(avg)) - 1] || '😐';
+          const moodBar = Array.from({ length: 5 }, (_, i) =>
+            i < Math.round(parseFloat(avg)) ? '🟩' : '⬜'
+          ).join('');
+
+          await sock.sendMessage(chatId, {
+            text: `📊 *MOOD SUMMARY — ${pushName}*\n_(7 Hari Terakhir)_\n\n${barEmoji} *Rata-rata Mood:* ${avg}/5\n${moodBar}\n\n📋 *Total Catatan:* ${weekLogs.length}x\n\n🏆 *Mood Terbanyak:*\n${topMoods}\n\n_Terus jaga mood positif ya! 💪_`
+          }, { quoted: msg });
           break;
         }
 
