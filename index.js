@@ -846,14 +846,61 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {},
               { logger, reuploadRequest: sock.updateMediaMessage });
 
-            // ── Watermark helper (512x512 PNG with KaProject Labs & 7AI) ──
-            const getWatermarkPngBuffer = async () => {
-              const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
-                <rect x="56" y="440" width="400" height="58" rx="12" ry="12" fill="#000000" fill-opacity="0.72"/>
-                <text x="256" y="465" font-family="Arial, Helvetica, sans-serif" font-size="20" fill="#ffffff" text-anchor="middle" font-weight="bold">KaProject Labs</text>
-                <text x="256" y="487" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#38bdf8" text-anchor="middle" font-weight="bold">7AI</text>
-              </svg>`;
-              return await sharp(Buffer.from(svg)).png().toBuffer();
+            // ── EXIF Metadata Injector (Sticker Pack Name & Publisher ala Sticker.ly) ──
+            const addExifMetadata = (webpBuffer, packName = 'KaProject Labs', publisher = '7AI') => {
+              try {
+                const json = {
+                  'sticker-pack-id': 'com.kaprojectlabs.7ai.' + Date.now(),
+                  'sticker-pack-name': packName,
+                  'sticker-pack-publisher': publisher,
+                  'emojis': ['🤖', '✨']
+                };
+                const jsonBuf = Buffer.from(JSON.stringify(json), 'utf8');
+                const exifAttr = Buffer.from([
+                  0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+                  0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00,
+                  0x00, 0x00, 0x16, 0x00, 0x00, 0x00
+                ]);
+                exifAttr.writeUInt32LE(jsonBuf.length, 14);
+                const exifPayload = Buffer.concat([exifAttr, jsonBuf]);
+
+                const exifHeader = Buffer.from('EXIF');
+                const exifChunkSize = Buffer.alloc(4);
+                exifChunkSize.writeUInt32LE(exifPayload.length, 0);
+                const padding = (exifPayload.length % 2 !== 0) ? Buffer.from([0x00]) : Buffer.alloc(0);
+                const fullExifChunk = Buffer.concat([exifHeader, exifChunkSize, exifPayload, padding]);
+
+                if (webpBuffer.toString('ascii', 0, 4) !== 'RIFF' || webpBuffer.toString('ascii', 8, 12) !== 'WEBP') {
+                  return webpBuffer;
+                }
+
+                let modifiedBuffer = Buffer.from(webpBuffer);
+                if (modifiedBuffer.toString('ascii', 12, 16) === 'VP8X') {
+                  modifiedBuffer[20] |= 0x08; // set EXIF flag
+                } else {
+                  const vp8xHeader = Buffer.from('VP8X');
+                  const vp8xChunkSize = Buffer.alloc(4);
+                  vp8xChunkSize.writeUInt32LE(10, 0);
+                  const vp8xPayload = Buffer.alloc(10);
+                  vp8xPayload[0] = 0x08;
+                  vp8xPayload.writeUIntLE(511, 4, 3);
+                  vp8xPayload.writeUIntLE(511, 7, 3);
+                  const vp8xChunk = Buffer.concat([vp8xHeader, vp8xChunkSize, vp8xPayload]);
+                  modifiedBuffer = Buffer.concat([
+                    modifiedBuffer.subarray(0, 12),
+                    vp8xChunk,
+                    modifiedBuffer.subarray(12)
+                  ]);
+                }
+
+                const newRiffSize = modifiedBuffer.length - 8 + fullExifChunk.length;
+                const result = Buffer.concat([modifiedBuffer, fullExifChunk]);
+                result.writeUInt32LE(newRiffSize, 4);
+                return result;
+              } catch (e) {
+                console.warn('[EXIF INJECT] Gagal sematkan EXIF:', e.message);
+                return webpBuffer;
+              }
             };
 
             const isAnimated = isDirectGif ||
@@ -864,7 +911,7 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             let stickerBuffer;
 
             if (isAnimated) {
-              // ── ANIMATED path: FFmpeg + Sharp PNG Watermark Overlay ──
+              // ── ANIMATED path: FFmpeg to WebP (No visual watermark banner overlay) ──
               const tmpId = randomBytes(6).toString('hex');
               const mimeType = (isDirectVideo || isQuotedVideo)
                 ? (msg.message?.videoMessage?.mimetype || targetMessage.message?.videoMessage?.mimetype || 'video/mp4')
@@ -872,26 +919,17 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               const ext = mimeType.includes('webm') ? '.webm' : mimeType.includes('gif') ? '.gif' : '.mp4';
               
               const tmpInFull = path.resolve(tmpdir(), `7ai_in_${tmpId}${ext}`);
-              const tmpWmPng  = path.resolve(tmpdir(), `7ai_wm_${tmpId}.png`);
               const tmpOut    = path.resolve(tmpdir(), `7ai_out_${tmpId}.webp`);
 
               await writeFile(tmpInFull, mediaBuffer);
-              const wmPngBuf = await getWatermarkPngBuffer();
-              await writeFile(tmpWmPng, wmPngBuf);
 
-              // Overlay watermark PNG directly on animated frames (No font/drawtext dependency required!)
               await new Promise((resolve, reject) => {
                 ffmpeg()
                   .input(tmpInFull)
                   .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
-                  .input(tmpWmPng)
-                  .complexFilter([
-                    '[0:v]fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000[base]',
-                    '[base][1:v]overlay=0:0[final]'
-                  ])
                   .outputOptions([
-                    '-map', '[final]',
                     '-vcodec', 'libwebp',
+                    '-vf', 'fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
                     '-loop', '0',
                     '-preset', 'default',
                     '-an',
@@ -904,28 +942,27 @@ ${CONFIG.COPYRIGHT.TEXT}`;
                   .run();
               });
 
-              stickerBuffer = await readFile(tmpOut);
+              const rawWebp = await readFile(tmpOut);
+              stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
 
               // Cleanup temp files
               try { await unlink(tmpInFull); } catch {}
-              try { await unlink(tmpWmPng); } catch {}
               try { await unlink(tmpOut); } catch {}
 
               await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-              console.log(`🎞️ [STICKER-ANIM] Berhasil dengan Watermark (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName}`);
+              console.log(`🎞️ [STICKER-ANIM] Berhasil dengan Paket Metadata (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName}`);
 
             } else {
-              // ── STATIC path: Sharp + Watermark Composite ──
-              const wmPngBuf = await getWatermarkPngBuffer();
-
-              stickerBuffer = await sharp(mediaBuffer)
+              // ── STATIC path: Sharp clean resize + EXIF Metadata Paket Stiker ──
+              const rawWebp = await sharp(mediaBuffer)
                 .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-                .composite([{ input: wmPngBuf, top: 0, left: 0 }])
                 .webp({ quality: 80 })
                 .toBuffer();
 
+              stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
+
               await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-              console.log(`🎨 [STICKER] Berhasil dengan Watermark (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
+              console.log(`🎨 [STICKER] Berhasil dengan Paket Metadata (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
             }
 
           } catch (err) {
