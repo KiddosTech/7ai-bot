@@ -26,6 +26,7 @@ import ffmpeg from 'fluent-ffmpeg';
 import { promisify } from 'util';
 import { exec } from 'child_process';
 import { tmpdir } from 'os';
+import path from 'path';
 import { randomBytes } from 'crypto';
 import { writeFile, readFile, unlink } from 'fs/promises';
 import { existsSync } from 'fs';
@@ -717,7 +718,9 @@ Halo, *${pushName}*! 👋
 🤖 *AI & UTILITAS*
 • \`!ai <pertanyaan>\` : Tanya AI (${CONFIG.AI.MODEL})
 • \`!hitung <rumus>\` : Kalkulator cepat
-• \`!motivasi\` : Kata mutiara penyemangat
+• \`!motivasi\` / \`!animequote\` : Kata mutiara & motivasi
+• \`!zodiak <nama>\` : Cek karakter zodiak & tips belajar
+• \`!dadu\` / \`!koin\` : Lempar dadu & koin keberuntungan
 
 🎨 *MEDIA*
 • \`!sticker\` / \`!s\` : Buat stiker gambar/GIF/video (Watermark: KaProject Labs & 7AI)
@@ -864,36 +867,51 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             let stickerBuffer;
 
             if (isAnimated) {
-              // ── ANIMATED path: use ffmpeg ──
-              const tmpId   = randomBytes(6).toString('hex');
-              const tmpIn   = `${tmpdir()}\\7ai_in_${tmpId}`;
-              const tmpOut  = `${tmpdir()}\\7ai_out_${tmpId}.webp`;
-
-              // Detect extension
+              // ── ANIMATED path: use ffmpeg with watermark ──
+              const tmpId = randomBytes(6).toString('hex');
               const mimeType = (isDirectVideo || isQuotedVideo)
                 ? (msg.message?.videoMessage?.mimetype || targetMessage.message?.videoMessage?.mimetype || 'video/mp4')
                 : 'image/gif';
               const ext = mimeType.includes('webm') ? '.webm' : mimeType.includes('gif') ? '.gif' : '.mp4';
-              const tmpInFull = tmpIn + ext;
+              
+              const tmpInFull = path.resolve(tmpdir(), `7ai_in_${tmpId}${ext}`);
+              const tmpOut = path.resolve(tmpdir(), `7ai_out_${tmpId}.webp`);
 
               await writeFile(tmpInFull, mediaBuffer);
 
+              // Konversi video/GIF ke WebP animasi dengan watermark KaProject Labs | 7AI
+              // Filter fallback agar aman jika build ffmpeg tidak mendukung drawtext
               await new Promise((resolve, reject) => {
-                ffmpeg(tmpInFull)
-                  .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
-                  .outputOptions([
-                    '-vcodec', 'libwebp',
-                    '-vf', "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,drawtext=text='KaProject Labs | 7AI':fontsize=22:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5:x=(w-text_w)/2:y=h-th-16",
-                    '-loop', '0',
-                    '-preset', 'default',
-                    '-an',
-                    '-vsync', '0',
-                    '-s', '512:512'
-                  ])
-                  .output(tmpOut)
-                  .on('end', resolve)
-                  .on('error', reject)
-                  .run();
+                const buildAndRun = (useDrawtext = true) => {
+                  const filterStr = useDrawtext
+                    ? "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,drawtext=text='KaProject Labs | 7AI':fontsize=22:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5:x=(w-text_w)/2:y=h-th-16"
+                    : "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000";
+
+                  ffmpeg(tmpInFull)
+                    .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
+                    .outputOptions([
+                      '-vcodec', 'libwebp',
+                      '-vf', filterStr,
+                      '-loop', '0',
+                      '-preset', 'default',
+                      '-an',
+                      '-vsync', '0',
+                      '-s', '512:512'
+                    ])
+                    .output(tmpOut)
+                    .on('end', resolve)
+                    .on('error', (err) => {
+                      if (useDrawtext && (err.message.includes('Filter not found') || err.message.includes('No such filter') || err.message.includes('drawtext'))) {
+                        console.warn('[STICKER] drawtext filter missing, falling back to clean scaling...');
+                        buildAndRun(false);
+                      } else {
+                        reject(err);
+                      }
+                    })
+                    .run();
+                };
+
+                buildAndRun(true);
               });
 
               stickerBuffer = await readFile(tmpOut);
@@ -1058,6 +1076,88 @@ ${CONFIG.COPYRIGHT.TEXT}`;
 
           await sock.sendMessage(chatId, {
             text: `📊 *MOOD SUMMARY — ${pushName}*\n_(7 Hari Terakhir)_\n\n${barEmoji} *Rata-rata Mood:* ${avg}/5\n${moodBar}\n\n📋 *Total Catatan:* ${weekLogs.length}x\n\n🏆 *Mood Terbanyak:*\n${topMoods}\n\n_Terus jaga mood positif ya! 💪_`
+          }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // FITUR BARU: KALKULATOR ZODIAK & RAMALAN SANTUN
+        // ----------------------------------------------------------
+        case 'zodiak': {
+          const zodiakData = {
+            capricorn: { name: 'Capricorn (22 Des - 19 Jan)', sifat: 'Disiplin, bertanggung jawab, dan pekerja keras', warna: 'Cokelat & Hitam', angka: '4, 8, 13', saran: 'Jangan terlalu memaksakan diri, istirahat itu perlu!' },
+            aquarius: { name: 'Aquarius (20 Jan - 18 Feb)', sifat: 'Kreatif, mandiri, dan suka mencoba hal baru', warna: 'Biru Langit & Perak', angka: '7, 11, 22', saran: 'Ide besarmu butuh eksekusi nyata, mulailah langkah kecil!' },
+            pisces: { name: 'Pisces (19 Feb - 20 Mar)', sifat: 'Empatis, penuh imajinasi, dan setia kawan', warna: 'Hijau Laut & Ungu', angka: '3, 9, 12', saran: 'Percayai intuisimu tapi tetap rasional dalam tugas kelas!' },
+            aries: { name: 'Aries (21 Mar - 19 Apr)', sifat: 'Penuh energi, berani, dan suka tantangan', warna: 'Merah Terang', angka: '1, 9, 10', saran: 'Fokuskan energimu ke belajar sebelum mulai bermain game!' },
+            taurus: { name: 'Taurus (20 Apr - 20 Mei)', sifat: 'Sabar, setia, dan menyukai kenyamanan', warna: 'Hijau Daun & Merah Muda', angka: '2, 6, 14', saran: 'Jangan gampang menunda PR, selesaikan sekarang agar akhir pekan tenang!' },
+            gemini: { name: 'Gemini (21 Mei - 20 Jun)', sifat: 'Komunikatif, cerdas, dan mudah bergaul', warna: 'Kuning & Oranye', angka: '5, 14, 23', saran: 'Fokus pada satu hal dulu agar hasil belajarmu maksimal!' },
+            cancer: { name: 'Cancer (21 Jun - 22 Jul)', sifat: 'Penyayang, perhatian, dan sangat menghargai teman', warna: 'Putih & Perak', angka: '2, 7, 20', saran: 'Jaga mood-mu dengan mendengarkan musik santai sepulang sekolah!' },
+            leo: { name: 'Leo (23 Jul - 22 Ags)', sifat: 'Percaya diri, berjiwa pemimpin, dan hangat', warna: 'Emas & Oranye Cerah', angka: '1, 5, 19', saran: 'Gunakan jiwa kepemimpinanmu untuk membimbing teman di kelompok!' },
+            virgo: { name: 'Virgo (23 Ags - 22 Sep)', sifat: 'Teliti, rapi, dan teratur dalam segala hal', warna: 'Abu-abu & Cokelat Muda', angka: '5, 14, 27', saran: 'Tidak ada yang sempurna, bersyukurlah atas setiap proses belajarmu!' },
+            libra: { name: 'Libra (23 Sep - 22 Okt)', sifat: 'Adil, cinta damai, dan suka keharmonisan', warna: 'Biru Muda & Pink', angka: '6, 15, 24', saran: 'Ambil keputusan dengan tegas, jangan ragu melangkah!' },
+            scorpio: { name: 'Scorpio (23 Okt - 21 Nov)', sifat: 'Gigih, berpendirian kuat, dan setia', warna: 'Merah Gelap & Hitam', angka: '8, 11, 18', saran: 'Buka hatimu untuk kolaborasi baru di kelas!' },
+            sagittarius: { name: 'Sagittarius (22 Nov - 21 Des)', sifat: 'Optimis, suka kebebasan, dan humoris', warna: 'Ungu & Biru Tua', angka: '3, 9, 21', saran: 'Pertahankan antusiasmemu dalam mempelajari pelajaran baru!' }
+          };
+
+          const inputZodiak = args[0]?.toLowerCase();
+          if (!inputZodiak || !zodiakData[inputZodiak]) {
+            const listZodiak = Object.keys(zodiakData).map(k => `\`${k}\``).join(', ');
+            await sock.sendMessage(chatId, {
+              text: `🔮 *7AI ZODIAK & KARAKTER*\n\nKetahui karakter dan tips harianmu!\nFormat: \`!zodiak <nama_zodiak>\`\n\n📋 *Daftar Zodiak:*\n${listZodiak}\n\n*Contoh:* \`!zodiak taurus\` atau \`!zodiak leo\``
+            }, { quoted: msg });
+            break;
+          }
+
+          const z = zodiakData[inputZodiak];
+          await sock.sendMessage(chatId, {
+            text: `✨ *KARAKTER ZODIAK — ${z.name.toUpperCase()}*\n────────────────────────────\n🌟 *Karakter:* ${z.sifat}\n🎨 *Warna Keberuntungan:* ${z.warna}\n🔢 *Angka Favorit:* ${z.angka}\n💡 *Tips Pelajar Hari Ini:*\n"${z.saran}"\n────────────────────────────\n_7A Intelligence — Tetap berusaha dan berdoa! 🚀_`
+          }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // FITUR BARU: QUOTE ANIME & MOTIVASI POPULER
+        // ----------------------------------------------------------
+        case 'animequote':
+        case 'katabijak': {
+          const quotes = [
+            { quote: "Jika kamu tidak mengambil risiko, kamu tidak bisa menciptakan masa depan.", char: "Monkey D. Luffy", anime: "One Piece" },
+            { quote: "Kerja keras tidak akan mengkhianati hasil, meskipun hasilnya butuh waktu untuk terlihat.", char: "Rock Lee", anime: "Naruto" },
+            { quote: "Jangan pernah menyerah! Menyerah adalah hal yang paling mudah dilakukan.", char: "Asta", anime: "Black Clover" },
+            { quote: "Ketakutan bukanlah hal yang buruk, itu memberitahumu di mana kelemahanmu berada.", char: "Gildarts Clive", anime: "Fairy Tail" },
+            { quote: "Masa depan milik mereka yang percaya pada keindahan mimpi-mimpinya.", char: "Hinata Shoyo", anime: "Haikyuu!!" },
+            { quote: "Kekuatan sejati manusia adalah kemampuan untuk mengubah diri mereka sendiri.", char: "Saitama", anime: "One Punch Man" },
+            { quote: "Lebih baik gagal dalam keaslian daripada berhasil dalam tiruan.", char: "Kakashi Hatake", anime: "Naruto" },
+            { quote: "Hidup ini seperti pensil yang akan habis, tapi meninggalkan tulisan indah dari kehidupan.", char: "Nami", anime: "One Piece" },
+            { quote: "Bukan karena kamu bisa maka kamu mencoba, tapi karena kamu mencoba maka kamu bisa.", char: "Midoriya Izuku", anime: "My Hero Academia" },
+            { quote: "Bermimpilah setinggi langit. Jika engkau jatuh, engkau akan jatuh di antara bintang-bintang.", char: "Ir. Soekarno", anime: "Pahlawan Indonesia" }
+          ];
+
+          const pick = quotes[Math.floor(Math.random() * quotes.length)];
+          await sock.sendMessage(chatId, {
+            text: `📜 *KATA BIJAK & INSPIRASI HARI INI*\n────────────────────────────\n_"${pick.quote}"_\n\n— *${pick.char}* (${pick.anime})\n────────────────────────────\n✨ Semangat menjalani hari dan belajarmu!`
+          }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // FITUR BARU: COIN FLIP (LEMPAR KOIN) & DICE (DADU)
+        // ----------------------------------------------------------
+        case 'koin':
+        case 'coinflip': {
+          const sisi = Math.random() < 0.5 ? '🪙 GAMBAR' : '🪙 ANGKA';
+          await sock.sendMessage(chatId, {
+            text: `🎲 *LEMPAR KOIN*\n\nKoin berputar di udara...\nDan hasilnya adalah: *${sisi}*!`
+          }, { quoted: msg });
+          break;
+        }
+
+        case 'dadu':
+        case 'roll': {
+          const angkaDadu = Math.floor(Math.random() * 6) + 1;
+          const daduEmoji = ['⚀ 1', '⚁ 2', '⚂ 3', '⚃ 4', '⚄ 5', '⚅ 6'][angkaDadu - 1];
+          await sock.sendMessage(chatId, {
+            text: `🎲 *LEMPAR DADU*\n\nDadu menggelinding...\nHasil lemparan: *${daduEmoji}*!`
           }, { quoted: msg });
           break;
         }
