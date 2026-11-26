@@ -846,17 +846,14 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {},
               { logger, reuploadRequest: sock.updateMediaMessage });
 
-            // ── Watermark SVG helper (bottom-right overlay) ──
-            const makeWatermarkSvg = (w, h) => {
-              const fontSize = Math.max(14, Math.round(w * 0.055));
-              const pad = Math.round(w * 0.025);
-              const lineH = fontSize + 4;
-              const totalH = lineH * 2 + pad;
-              return Buffer.from(`<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">
-                <rect x="${pad}" y="${h - totalH - pad}" width="${w - pad * 2}" height="${totalH}" rx="6" ry="6" fill="rgba(0,0,0,0.45)"/>
-                <text x="${w / 2}" y="${h - totalH - pad + lineH}" font-family="sans-serif" font-size="${fontSize}" fill="white" fill-opacity="0.9" text-anchor="middle" font-weight="bold">KaProject Labs</text>
-                <text x="${w / 2}" y="${h - totalH - pad + lineH * 2}" font-family="sans-serif" font-size="${Math.round(fontSize * 0.85)}" fill="white" fill-opacity="0.75" text-anchor="middle">7AI</text>
-              </svg>`);
+            // ── Watermark helper (512x512 PNG with KaProject Labs & 7AI) ──
+            const getWatermarkPngBuffer = async () => {
+              const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">
+                <rect x="56" y="440" width="400" height="58" rx="12" ry="12" fill="#000000" fill-opacity="0.72"/>
+                <text x="256" y="465" font-family="Arial, Helvetica, sans-serif" font-size="20" fill="#ffffff" text-anchor="middle" font-weight="bold">KaProject Labs</text>
+                <text x="256" y="487" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#38bdf8" text-anchor="middle" font-weight="bold">7AI</text>
+              </svg>`;
+              return await sharp(Buffer.from(svg)).png().toBuffer();
             };
 
             const isAnimated = isDirectGif ||
@@ -867,7 +864,7 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             let stickerBuffer;
 
             if (isAnimated) {
-              // ── ANIMATED path: use ffmpeg with watermark ──
+              // ── ANIMATED path: FFmpeg + Sharp PNG Watermark Overlay ──
               const tmpId = randomBytes(6).toString('hex');
               const mimeType = (isDirectVideo || isQuotedVideo)
                 ? (msg.message?.videoMessage?.mimetype || targetMessage.message?.videoMessage?.mimetype || 'video/mp4')
@@ -875,69 +872,60 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               const ext = mimeType.includes('webm') ? '.webm' : mimeType.includes('gif') ? '.gif' : '.mp4';
               
               const tmpInFull = path.resolve(tmpdir(), `7ai_in_${tmpId}${ext}`);
-              const tmpOut = path.resolve(tmpdir(), `7ai_out_${tmpId}.webp`);
+              const tmpWmPng  = path.resolve(tmpdir(), `7ai_wm_${tmpId}.png`);
+              const tmpOut    = path.resolve(tmpdir(), `7ai_out_${tmpId}.webp`);
 
               await writeFile(tmpInFull, mediaBuffer);
+              const wmPngBuf = await getWatermarkPngBuffer();
+              await writeFile(tmpWmPng, wmPngBuf);
 
-              // Konversi video/GIF ke WebP animasi dengan watermark KaProject Labs | 7AI
-              // Filter fallback agar aman jika build ffmpeg tidak mendukung drawtext
+              // Overlay watermark PNG directly on animated frames (No font/drawtext dependency required!)
               await new Promise((resolve, reject) => {
-                const buildAndRun = (useDrawtext = true) => {
-                  const filterStr = useDrawtext
-                    ? "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,drawtext=text='KaProject Labs | 7AI':fontsize=22:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5:x=(w-text_w)/2:y=h-th-16"
-                    : "fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000";
-
-                  ffmpeg(tmpInFull)
-                    .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
-                    .outputOptions([
-                      '-vcodec', 'libwebp',
-                      '-vf', filterStr,
-                      '-loop', '0',
-                      '-preset', 'default',
-                      '-an',
-                      '-vsync', '0',
-                      '-s', '512:512'
-                    ])
-                    .output(tmpOut)
-                    .on('end', resolve)
-                    .on('error', (err) => {
-                      if (useDrawtext && (err.message.includes('Filter not found') || err.message.includes('No such filter') || err.message.includes('drawtext'))) {
-                        console.warn('[STICKER] drawtext filter missing, falling back to clean scaling...');
-                        buildAndRun(false);
-                      } else {
-                        reject(err);
-                      }
-                    })
-                    .run();
-                };
-
-                buildAndRun(true);
+                ffmpeg()
+                  .input(tmpInFull)
+                  .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
+                  .input(tmpWmPng)
+                  .complexFilter([
+                    '[0:v]fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000[base]',
+                    '[base][1:v]overlay=0:0[final]'
+                  ])
+                  .outputOptions([
+                    '-map', '[final]',
+                    '-vcodec', 'libwebp',
+                    '-loop', '0',
+                    '-preset', 'default',
+                    '-an',
+                    '-vsync', '0',
+                    '-s', '512:512'
+                  ])
+                  .output(tmpOut)
+                  .on('end', resolve)
+                  .on('error', reject)
+                  .run();
               });
 
               stickerBuffer = await readFile(tmpOut);
 
               // Cleanup temp files
               try { await unlink(tmpInFull); } catch {}
+              try { await unlink(tmpWmPng); } catch {}
               try { await unlink(tmpOut); } catch {}
 
               await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-              console.log(`🎞️ [STICKER-ANIM] Berhasil (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName}`);
+              console.log(`🎞️ [STICKER-ANIM] Berhasil dengan Watermark (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName}`);
 
             } else {
-              // ── STATIC path: use sharp + SVG watermark ──
-              const { width, height } = await sharp(mediaBuffer).metadata();
-              const w = width || 512;
-              const h = height || 512;
-              const wmSvg = makeWatermarkSvg(w, h);
+              // ── STATIC path: Sharp + Watermark Composite ──
+              const wmPngBuf = await getWatermarkPngBuffer();
 
               stickerBuffer = await sharp(mediaBuffer)
                 .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-                .composite([{ input: wmSvg, gravity: 'south' }])
+                .composite([{ input: wmPngBuf, top: 0, left: 0 }])
                 .webp({ quality: 80 })
                 .toBuffer();
 
               await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-              console.log(`🎨 [STICKER] Berhasil (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
+              console.log(`🎨 [STICKER] Berhasil dengan Watermark (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
             }
 
           } catch (err) {
