@@ -420,6 +420,10 @@ async function startBot() {
   // ============================================================
   sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
     try {
+      // Gate: Grup harus sudah terdaftar via !setgroup
+      const isRegistered = await db.isGroupRegistered(id);
+      if (!isRegistered) return;
+
       const settings = await db.getChatSettings(id);
       if (!settings.welcomeMsg) return;
 
@@ -478,6 +482,30 @@ async function startBot() {
 
       const pushName = msg.pushName || 'Siswa 7A';
       const senderPhone = senderJid.split('@')[0];
+
+      // ============================================================
+      // GROUP REGISTRATION GATE (Wajib !setgroup)
+      // Jika di dalam grup belum di-!setgroup, Bot 7AI tidak merespon apapun
+      // kecuali perintah !setgroup oleh Admin
+      // ============================================================
+      if (isGroup) {
+        const isRegistered = await db.isGroupRegistered(chatId);
+        if (!isRegistered) {
+          // Hanya izinkan perintah !setgroup dari Admin
+          const isSetGroupCmd = body.startsWith(CONFIG.BOT.PREFIX) && body.slice(CONFIG.BOT.PREFIX.length).trim().toLowerCase().startsWith('setgroup');
+          if (isSetGroupCmd) {
+            const isAdmin = await db.isUserAdmin(senderJid);
+            if (!isAdmin) {
+              await sock.sendMessage(chatId, { text: `⛔ Grup ini belum diaktifkan! Hanya Admin bot yang dapat mendaftarkan grup ini dengan \`!setgroup\`.` }, { quoted: msg });
+              return;
+            }
+            // Admin menjalankan !setgroup, izinkan lanjut ke router command di bawah
+          } else {
+            // Abaikan seluruh pesan, link, flood, kuis, command lainnya
+            return;
+          }
+        }
+      }
 
       // Auto-read (centang biru)
       if (isGroup) {
@@ -723,7 +751,9 @@ Halo, *${pushName}*! 👋
 • \`!dadu\` / \`!koin\` : Lempar dadu & koin keberuntungan
 
 🎨 *MEDIA*
-• \`!sticker\` / \`!s\` : Buat stiker gambar/GIF/video (Watermark: KaProject Labs & 7AI)
+• \`!sticker\` / \`!s\` : Buat stiker gambar/GIF/video
+• 🔊 *Stiker dengan Suara* : Kirim/reply video (maks 15 dtk) dengan \`!sticker\`, bot otomatis menghasilkan stiker animasi + voice note suaranya!
+• Metadata Paket: *KaProject Labs | 7AI*
 
 🎭 *MOOD TRACKER*
 • \`!mood <perasaan> [catatan]\` : Catat mood harianmu
@@ -810,30 +840,36 @@ ${CONFIG.COPYRIGHT.TEXT}`;
         // ----------------------------------------------------------
         case 'sticker':
         case 's':
-        case 'stiker': {
+        case 'stiker':
+        case 'stickersound':
+        case 'stickersuara':
+        case 'ssound': {
           const isDirectImage   = msg.message?.imageMessage;
           const isDirectVideo   = msg.message?.videoMessage;
+          const isDirectAudio   = msg.message?.audioMessage;
           const isDirectGif     = isDirectImage && msg.message.imageMessage?.gifPlayback;
           const quotedCtx       = msg.message?.extendedTextMessage?.contextInfo;
           const isQuotedImage   = quotedCtx?.quotedMessage?.imageMessage;
           const isQuotedVideo   = quotedCtx?.quotedMessage?.videoMessage;
+          const isQuotedAudio   = quotedCtx?.quotedMessage?.audioMessage;
+          const isQuotedSticker = quotedCtx?.quotedMessage?.stickerMessage;
 
-          const hasMedia = isDirectImage || isDirectVideo || isQuotedImage || isQuotedVideo;
+          const hasMedia = isDirectImage || isDirectVideo || isQuotedImage || isQuotedVideo || isQuotedSticker || isQuotedAudio;
 
           if (!hasMedia) {
             await sock.sendMessage(chatId, {
-              text: `⚠️ *Format Salah!*\n\nKirim atau reply:\n• 🖼️ Gambar → stiker statis\n• 🎞️ GIF → stiker bergerak\n• 🎬 Video (maks 10 detik) → stiker bergerak\n\nContoh: kirim gambar/gif/video dengan caption \`!sticker\``
+              text: `⚠️ *Format Salah!*\n\nKirim atau reply:\n• 🖼️ *Gambar* → Stiker statis\n• 🎞️ *GIF / Video* → Stiker bergerak\n• 🔊 *Stiker Bersuara*:\n  - Balas video pendek dengan \`!sticker\`\n  - Atau balas gambar/stiker yang disertai audio dengan \`!stickersound\`\n\n_Semua stiker otomatis diberi paket EXIF KaProject Labs & 7AI!_`
             }, { quoted: msg });
             return;
           }
 
           try {
-            await sock.sendMessage(chatId, { text: `⏳ Memproses stiker dengan watermark *KaProject Labs | 7AI*...` }, { quoted: msg });
+            await sock.sendMessage(chatId, { text: `⏳ Memproses stiker (*KaProject Labs | 7AI*)...` }, { quoted: msg });
 
-            // Build target message for download
-            let targetMessage = msg;
-            if (isQuotedImage || isQuotedVideo) {
-              targetMessage = {
+            // 1. Tentukan target media gambar/video/stiker
+            let targetMediaMsg = msg;
+            if (isQuotedImage || isQuotedVideo || isQuotedSticker) {
+              targetMediaMsg = {
                 key: {
                   remoteJid: chatId,
                   id: quotedCtx.stanzaId,
@@ -843,7 +879,8 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               };
             }
 
-            const mediaBuffer = await downloadMediaMessage(targetMessage, 'buffer', {},
+            // Download media gambar/video
+            const mediaBuffer = await downloadMediaMessage(targetMediaMsg, 'buffer', {},
               { logger, reuploadRequest: sock.updateMediaMessage });
 
             // ── EXIF Metadata Injector (Sticker Pack Name & Publisher ala Sticker.ly) ──
@@ -909,12 +946,28 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               (isQuotedImage && quotedCtx?.quotedMessage?.imageMessage?.gifPlayback);
 
             let stickerBuffer;
+            let audioBuffer = null;
+
+            // Jika mereply audio bersamaan dengan gambar statis
+            if (isQuotedAudio) {
+              const audioTarget = {
+                key: {
+                  remoteJid: chatId,
+                  id: quotedCtx.stanzaId,
+                  participant: quotedCtx.participant
+                },
+                message: quotedCtx.quotedMessage
+              };
+              try {
+                audioBuffer = await downloadMediaMessage(audioTarget, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+              } catch (e) { console.warn('Gagal unduh audio balasan:', e.message); }
+            }
 
             if (isAnimated) {
-              // ── ANIMATED path: FFmpeg to WebP (No visual watermark banner overlay) ──
+              // ── ANIMATED path: FFmpeg to WebP ──
               const tmpId = randomBytes(6).toString('hex');
               const mimeType = (isDirectVideo || isQuotedVideo)
-                ? (msg.message?.videoMessage?.mimetype || targetMessage.message?.videoMessage?.mimetype || 'video/mp4')
+                ? (msg.message?.videoMessage?.mimetype || targetMediaMsg.message?.videoMessage?.mimetype || 'video/mp4')
                 : 'image/gif';
               const ext = mimeType.includes('webm') ? '.webm' : mimeType.includes('gif') ? '.gif' : '.mp4';
               
@@ -945,12 +998,33 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               const rawWebp = await readFile(tmpOut);
               stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
 
+              // Ekstraksi audio jika dari video
+              if (!audioBuffer && (isDirectVideo || isQuotedVideo)) {
+                const tmpAudio = path.resolve(tmpdir(), `7ai_aud_${tmpId}.mp3`);
+                try {
+                  await new Promise((resolve, reject) => {
+                    ffmpeg(tmpInFull)
+                      .outputOptions([
+                        '-vn',
+                        '-c:a', 'libmp3lame',
+                        '-b:a', '128k',
+                        '-t', '15'
+                      ])
+                      .output(tmpAudio)
+                      .on('end', resolve)
+                      .on('error', reject)
+                      .run();
+                  });
+                  audioBuffer = await readFile(tmpAudio);
+                  try { await unlink(tmpAudio); } catch {}
+                } catch (audioErr) {
+                  console.log(`[STICKER AUDIO] Video tanpa audio:`, audioErr.message);
+                }
+              }
+
               // Cleanup temp files
               try { await unlink(tmpInFull); } catch {}
               try { await unlink(tmpOut); } catch {}
-
-              await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-              console.log(`🎞️ [STICKER-ANIM] Berhasil dengan Paket Metadata (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName}`);
 
             } else {
               // ── STATIC path: Sharp clean resize + EXIF Metadata Paket Stiker ──
@@ -960,10 +1034,22 @@ ${CONFIG.COPYRIGHT.TEXT}`;
                 .toBuffer();
 
               stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
-
-              await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-              console.log(`🎨 [STICKER] Berhasil dengan Paket Metadata (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
             }
+
+            // 1. Kirim Stiker (Statis atau Animasi)
+            await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
+
+            // 2. Jika ada rekaman suara/audio, kirim suara stikernya (PTT Voice Note)
+            if (audioBuffer && audioBuffer.length > 500) {
+              await sock.sendMessage(chatId, {
+                audio: audioBuffer,
+                mimetype: 'audio/mp4',
+                ptt: true
+              }, { quoted: msg });
+              console.log(`🔊 [STICKER-AUDIO] Audio stiker berhasil dikirim untuk ${pushName}`);
+            }
+
+            console.log(`🎨 [STICKER] Berhasil dikirim (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
 
           } catch (err) {
             console.error(`[STICKER ERROR]`, err);
@@ -1949,10 +2035,13 @@ ${CONFIG.COPYRIGHT.TEXT}`;
         case 'delgroup': {
           const isAdmin = await db.isUserAdmin(senderJid);
           if (!isAdmin) { await sock.sendMessage(chatId, { text: `⛔ Hanya Admin!` }, { quoted: msg }); return; }
-          const targetG = isGroup ? chatId : args[0];
-          if (!targetG) { await sock.sendMessage(chatId, { text: `⚠️ Ketik !delgroup di grup atau masukkan ID grup!` }, { quoted: msg }); return; }
+          let targetG = args[0] ? args[0].trim() : (isGroup ? chatId : null);
+          if (!targetG) { await sock.sendMessage(chatId, { text: `⚠️ Ketik \`!delgroup\` di grup atau masukkan ID grup! Contoh: \`!delgroup 120363409584377696@g.us\`` }, { quoted: msg }); return; }
+          if (!targetG.includes('@g.us')) {
+            targetG = `${targetG}@g.us`;
+          }
           const updated = await db.unregisterGroup(targetG);
-          await sock.sendMessage(chatId, { text: `✅ Grup \`${targetG}\` dihapus. Sisa: *${updated.length} Grup*.` }, { quoted: msg });
+          await sock.sendMessage(chatId, { text: `✅ Grup \`${targetG}\` berhasil dihapus.\nSisa grup terdaftar: *${updated.length} Grup*.` }, { quoted: msg });
           break;
         }
 

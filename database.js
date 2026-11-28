@@ -348,13 +348,30 @@ export async function registerGroup(groupId) {
  * Multi-group: Unregister a group
  */
 export async function unregisterGroup(groupId) {
+  const cleanId = (groupId || '').trim();
   const config = await getConfig();
-  config.registeredGroups = (config.registeredGroups || []).filter(g => g !== groupId);
-  if (config.targetGroupId === groupId) {
+  config.registeredGroups = (config.registeredGroups || []).filter(g => {
+    const rawG = g.trim();
+    return rawG !== cleanId && rawG !== `${cleanId}@g.us` && rawG.split('@')[0] !== cleanId;
+  });
+  if (config.targetGroupId === cleanId || config.targetGroupId === `${cleanId}@g.us` || config.targetGroupId?.split('@')[0] === cleanId) {
     config.targetGroupId = config.registeredGroups[0] || null;
   }
   await updateConfig({ registeredGroups: config.registeredGroups, targetGroupId: config.targetGroupId });
   return config.registeredGroups;
+}
+
+/**
+ * Multi-group: Check if a group is registered
+ */
+export async function isGroupRegistered(groupId) {
+  if (!groupId) return false;
+  const config = await getConfig();
+  const cleanId = groupId.trim();
+  return (config.registeredGroups || []).some(g => {
+    const rawG = g.trim();
+    return rawG === cleanId || rawG === `${cleanId}@g.us` || rawG.split('@')[0] === cleanId;
+  });
 }
 
 /**
