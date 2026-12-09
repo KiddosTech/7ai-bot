@@ -4,7 +4,7 @@
  * Licensed under the GNU General Public License v3.0 (GPL-3.0)
  */
 
-import { CONFIG } from './config.js';
+import { CONFIG } from './config.ts';
 
 // =============================================================================
 // BANK SOAL KUIS AKADEMIK SMP KELAS 7 LENGKAP (75 SOAL)

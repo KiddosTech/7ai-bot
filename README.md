@@ -78,10 +78,19 @@
 
 ## 🚀 Cara Menjalankan Bot
 
-Jalankan perintah berikut di terminal:
+Gunakan Bun 1.4+ dan Node.js 20+ (Baileys 7). Install dependensi dan jalankan bot:
 
 ```powershell
-npm start
+bun install
+bun run start
 ```
 
 Scan QR code yang muncul di terminal menggunakan aplikasi WhatsApp di HP Anda (**Perangkat Tertaut**).
+
+### Dashboard Vue
+
+Jalankan `bun run website`, lalu buka `http://localhost:5173`. Dashboard membaca status bot dari API lokal pada port 3000.
+
+### Menjaga proses dengan PM2
+
+PM2 sudah termasuk sebagai dependensi proyek. Jalankan `bun run pm2:start`; PM2 akan memulai ulang proses jika bot berhenti. Gunakan `bun run pm2:stop` untuk menghentikannya.

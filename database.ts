@@ -6,7 +6,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { CONFIG } from './config.js';
+import { CONFIG } from './config.ts';
 
 // Mutex / Queue for serializing file writes and avoiding race conditions
 class WriteQueue {

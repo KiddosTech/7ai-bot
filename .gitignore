@@ -1,5 +1,10 @@
 node_modules/
+dist/
+website/dist/
+bun.lockb
+*.tsbuildinfo
 .env
+baileys_auth/
 auth_info/
 session/
 *.log

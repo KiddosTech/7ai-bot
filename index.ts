@@ -30,22 +30,50 @@ import path from 'path';
 import { randomBytes } from 'crypto';
 import { writeFile, readFile, unlink } from 'fs/promises';
 import { existsSync } from 'fs';
+import { createServer } from 'http';
 
 ffmpeg.setFfmpegPath(ffmpegStatic);
 const execAsync = promisify(exec);
 
-import { CONFIG } from './config.js';
-import * as db from './database.js';
-import { aiService } from './aiService.js';
-import * as games from './games.js';
-import { sevnix } from './sevnix.js';
-import { uno } from './uno.js';
+import { CONFIG } from './config.ts';
+import * as db from './database.ts';
+import { aiService } from './aiService.ts';
+import * as games from './games.ts';
+import { sevnix } from './sevnix.ts';
+import { uno } from './uno.ts';
 
 // Cache for retrying decryption and preventing Bad MAC loops
 const msgRetryCounterCache = new NodeCache({ stdTTL: 5 * 60, checkperiod: 60 });
 
 // Active socket instance tracking
 let activeSock = null;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let cronJobsStarted = false;
+
+createServer((request, response) => {
+  if (request.url !== '/api/status') {
+    response.writeHead(404).end();
+    return;
+  }
+  response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  response.end(JSON.stringify({ connected: activeSock?.ws?.readyState === 1, checkedAt: new Date().toISOString() }));
+}).listen(Number(process.env.STATUS_PORT || 3000), '0.0.0.0', () => {
+  console.log(`[WEB] Status API listening on port ${process.env.STATUS_PORT || 3000}`);
+});
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) return;
+  const delay = delayMs ?? Math.min(5000 * (2 ** reconnectAttempt++), 60000);
+  console.warn(`[BAILEYS] Reconnect scheduled in ${Math.round(delay / 1000)}s`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot().catch((error) => {
+      console.error('[BAILEYS] Reconnect startup failed:', error.message);
+      scheduleReconnect();
+    });
+  }, delay);
+}
 
 // Suppress unhandled libsignal Bad MAC errors from crashing process
 process.on('unhandledRejection', (reason) => {
@@ -276,8 +304,16 @@ async function startBot() {
   await db.initDatabase();
 
   const { state, saveCreds } = await useMultiFileAuthState(CONFIG.PATHS.AUTH_DIR);
-  const { version, isLatest } = await fetchLatestBaileysVersion();
-  console.log(`[BAILEYS] 📦 Menggunakan Baileys v${version.join('.')} (Versi Terbaru: ${isLatest})`);
+  let version;
+  try {
+    const latest = await fetchLatestBaileysVersion();
+    version = latest.version;
+    console.log(`[BAILEYS] 📦 WhatsApp Web protocol ${version.join('.')} (latest: ${latest.isLatest})`);
+  } catch (error) {
+    console.error('[BAILEYS] Could not fetch the current WhatsApp Web protocol version:', error.message);
+    scheduleReconnect();
+    return;
+  }
 
   if (activeSock) {
     activeSock.ev.removeAllListeners();
@@ -318,6 +354,7 @@ async function startBot() {
     }
 
     if (connection === 'open') {
+      reconnectAttempt = 0;
       console.log('\n======================================================');
       console.log(`✅ [${getLogTimestamp()}] KONEKSI WHATSAPP BERHASIL TERHUBUNG & AKTIF!`);
       console.log(`📅 Waktu Server: ${formatJakartaTime()}`);
@@ -329,8 +366,8 @@ async function startBot() {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       console.warn(`[BAILEYS] ⚠️ [${getLogTimestamp()}] Koneksi terputus dengan status: ${statusCode}`);
 
-      if (statusCode === DisconnectReason.loggedOut) {
-        console.error(`[BAILEYS] ❌ Perangkat di-logout. Jalankan 'npm run clean-auth' lalu restart.`);
+      if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
+        console.error('[BAILEYS] Session is invalid/logged out. Re-link this device; auth data was preserved.');
         return;
       }
 
@@ -339,23 +376,19 @@ async function startBot() {
         console.error('🚨 [STATUS 440 - connectionReplaced] KONFLIK SESI TERDETEKSI!');
         console.error('Ada bot/sesi lain menyala bersamaan. Menunggu 25 detik...');
         console.error('======================================================\n');
-        setTimeout(() => startBot(), 25000);
+        scheduleReconnect(25000);
         return;
       }
-
-      if (statusCode === DisconnectReason.badSession) {
-        console.error(`[BAILEYS] ❌ Sesi korup. Jalankan 'npm run clean-auth' dan scan ulang.`);
-        return;
-      }
-
-      console.log(`[BAILEYS] 🔄 Menghubungkan ulang dalam 5 detik...`);
-      setTimeout(() => startBot(), 5000);
+      if (statusCode === 405) console.warn('[BAILEYS] WhatsApp rejected the Web handshake (405). Refreshing protocol version before retry.');
+      scheduleReconnect();
     }
   });
 
   // ============================================================
   // CRON: 00:00 WIB - RESET DAILY LIMITS + VIP MAINTENANCE
   // ============================================================
+  if (!cronJobsStarted) {
+  cronJobsStarted = true;
   cron.schedule('0 0 * * *', async () => {
     console.log('\n======================================================');
     console.log(`⏰ [CRON 00:00 WIB] Reset limit AI harian & evaluasi VIP...`);
@@ -369,7 +402,7 @@ async function startBot() {
 
       for (const item of resetResult.expiredFastTrack) {
         try {
-          await sock.sendMessage(item.jid, {
+          await activeSock.sendMessage(item.jid, {
             text: `ℹ️ *Pemberitahuan Sistem 7AI*\n\nHalo *${item.name}*, masa aktif VIP Fast-Track kamu telah berakhir.\nAkunmu kembali menjadi *Member reguler* (Limit AI 5x/Hari).\n\nKetik *!buyvip* untuk mengaktifkan kembali!`
           });
         } catch (e) { console.warn(`[CRON NOTIF] Gagal kirim ke ${item.jid}:`, e.message); }
@@ -377,7 +410,7 @@ async function startBot() {
 
       for (const item of resetResult.demotedRealVip) {
         try {
-          await sock.sendMessage(item.jid, {
+          await activeSock.sendMessage(item.jid, {
             text: `⚠️ *Real VIP Dinonaktifkan*\n\nHalo *${item.name}*, poinmu (${item.remainingPoints}) kurang dari 50 poin untuk biaya harian Real VIP.\nStatus dinonaktifkan ke *Member reguler*.\n\nAyo kumpulkan poin dengan *!kuis*, *!tebakkata*, *!tebakangka*!`
           });
         } catch (e) { console.warn(`[CRON NOTIF] Gagal kirim ke ${item.jid}:`, e.message); }
@@ -385,7 +418,7 @@ async function startBot() {
 
       for (const item of resetResult.renewedRealVip) {
         try {
-          await sock.sendMessage(item.jid, {
+          await activeSock.sendMessage(item.jid, {
             text: `💎 *Real VIP Diperpanjang!*\n\nHalo *${item.name}*, Real VIP aktif! (-50 Poin)\n• Sisa Poin: *${item.remainingPoints} Poin*\n• Limit AI Hari Ini: *${item.newLimit}x*\n\nSelamat belajar bersama 7AI!`
           });
         } catch (e) { console.warn(`[CRON NOTIF] Gagal kirim ke ${item.jid}:`, e.message); }
@@ -403,7 +436,7 @@ async function startBot() {
       const dueList = await db.checkDueReminders();
       for (const rem of dueList) {
         try {
-          await sock.sendMessage(rem.chatId, {
+          await activeSock.sendMessage(rem.chatId, {
             text: `⏰ *PENGINGAT 7AI!*\n\n@${rem.jid.split('@')[0]}, ini pengingat yang kamu buat:\n\n📝 *"${rem.message}"*\n\n_Dikirim oleh sistem pengingat 7AI._`,
             mentions: [rem.jid]
           });
@@ -414,6 +447,7 @@ async function startBot() {
       console.error('[REMINDER CRON] Error:', err.message);
     }
   }, { timezone: CONFIG.BOT.TIMEZONE });
+  }
 
   // ============================================================
   // GROUP PARTICIPANTS EVENTS (Welcome Message)
