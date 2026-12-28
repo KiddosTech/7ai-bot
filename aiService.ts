@@ -1,6 +1,11 @@
 import { CONFIG } from './config.ts';
 
 class AIService {
+  baseUrl: string;
+  model: string;
+  keys: string[];
+  currentKeyIndex: number;
+
   constructor() {
     this.baseUrl = CONFIG.AI.BASE_URL.replace(/\/+$/, '');
     this.model = CONFIG.AI.MODEL;
@@ -32,7 +37,7 @@ class AIService {
    * @param {string} prompt - The question or prompt from the user
    * @param {object} userInfo - Metadata about the user asking the question
    */
-  async askAI(prompt, userInfo = {}) {
+  async askAI(prompt: string, userInfo: { name?: string; role?: string } = {}): Promise<string> {
     if (this.keys.length === 0) {
       console.error('[AI SERVICE] ❌ API Key belum diatur di file .env!');
       return '⚠️ Maaf, API Key AI belum dikonfigurasi di file `.env`. Harap hubungi Admin bot untuk mengisi `AI_API_KEY_1`.';

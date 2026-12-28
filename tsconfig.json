@@ -5,7 +5,6 @@
     "moduleResolution": "NodeNext",
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "noCheck": true,
     "strict": false,
     "skipLibCheck": true,
     "types": ["node"]

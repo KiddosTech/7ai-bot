@@ -5,6 +5,13 @@
  */
 
 class SevnixShell {
+  hostname: string;
+  kernel: string;
+  version: string;
+  uptimeStart: number;
+  sessions: Map<string, any>;
+  fs: Record<string, any>;
+
   constructor() {
     this.hostname = "sevnix-7ai";
     this.kernel = "Linux sevnix 6.1.0-7ai-generic #1 SMP PREEMPT_DYNAMIC 2026 x86_64 GNU/Linux";

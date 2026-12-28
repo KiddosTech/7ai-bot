@@ -380,6 +380,16 @@ export function getRandomDare() {
   return DARE_BANK[idx];
 }
 
+const MOTIVATIONAL_QUOTES = [
+  "Pendidikan adalah senjata paling mematikan di dunia, karena dengan pendidikan kamu dapat mengubah dunia. — Nelson Mandela",
+  "Belajar hari ini adalah investasi terbaik untuk masa depanmu esok. Terus semangat Kelas 7A! 🚀",
+  "Jangan takut gagal, karena kegagalan adalah guru terbaik menuju kesuksesan. 💪",
+  "Sedikit demi sedikit, lama-lama menjadi bukit. Konsisten belajar 15 menit sehari jauh lebih baik daripada tidak sama sekali!",
+  "Bermimpilah setinggi langit. Jika engkau jatuh, engkau akan jatuh di antara bintang-bintang. — Ir. Soekarno",
+  "Orang yang berhenti belajar akan menjadi pemilik masa lalu. Orang yang terus belajar akan menjadi pemilik masa depan. ✨",
+  "Kesuksesan bukan milik orang yang paling pintar, tapi milik mereka yang paling gigih berusaha! 🔥"
+];
+
 export function getRandomMotivation() {
   const idx = Math.floor(Math.random() * MOTIVATIONAL_QUOTES.length);
   return MOTIVATIONAL_QUOTES[idx];

@@ -13,6 +13,10 @@ const cleanNumber = (num) => (num || '').replace(/[^0-9]/g, '');
 const ROOT_NUMBER = cleanNumber(process.env.ROOT_ADMIN_NUMBER) || '6282342067571';
 const OPMIN_NUMBER = cleanNumber(process.env.OPERATIONAL_ADMIN_NUMBER) || '6282143856964';
 
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const CACHE_DIR = path.resolve(process.env.CACHE_DIR || path.join(DATA_DIR, 'cache'));
+const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(__dirname, 'baileys_auth'));
+
 export const CONFIG = {
   // Copyright & Licensing
   COPYRIGHT: {
@@ -152,12 +156,14 @@ Tugasmu adalah:
     GAME_TIMEOUT_SECONDS: 90
   },
 
-  // Paths
+  // Paths (override via DATA_DIR / CACHE_DIR / AUTH_DIR env vars for persistent redeploys)
   PATHS: {
-    DATA_DIR: path.join(__dirname, 'data'),
-    USERS_FILE: path.join(__dirname, 'data', 'users.json'),
-    CONFIG_FILE: path.join(__dirname, 'data', 'config.json'),
-    AUTH_DIR: path.join(__dirname, 'baileys_auth')
+    DATA_DIR,
+    CACHE_DIR,
+    CACHE_FILE: path.join(CACHE_DIR, 'runtime-cache.json'),
+    USERS_FILE: path.join(DATA_DIR, 'users.json'),
+    CONFIG_FILE: path.join(DATA_DIR, 'config.json'),
+    AUTH_DIR
   }
 };
 

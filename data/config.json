@@ -16,5 +16,19 @@
     "date": "",
     "records": {}
   },
-  "pendingBroadcasts": {}
+  "pendingBroadcasts": {},
+  "settings": {
+    "antiSpam": true,
+    "antiLink": true,
+    "welcomeMsg": true,
+    "gameMode": true,
+    "aiMode": true,
+    "autoRead": false,
+    "groupGuard": true,
+    "maxWarns": 3
+  },
+  "groupSettings": {},
+  "warnings": {},
+  "afk": {},
+  "reminders": []
 }

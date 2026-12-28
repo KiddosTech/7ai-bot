@@ -10,57 +10,144 @@ import { CONFIG } from './config.ts';
 
 // Mutex / Queue for serializing file writes and avoiding race conditions
 class WriteQueue {
+  queue: Promise<any>;
+
   constructor() {
     this.queue = Promise.resolve();
   }
 
-  enqueue(fn) {
+  enqueue<T>(fn: () => Promise<T>): Promise<T> {
     this.queue = this.queue.then(fn, fn);
     return this.queue;
   }
 }
 
+export interface UserRecord {
+  name: string;
+  role: string;
+  vipType: string;
+  vipExpiredAt: number | null;
+  points: number;
+  customAiLimit: number;
+  aiUsedToday: number;
+  isBanned: boolean;
+  createdAt: string;
+  streakCount?: number;
+  bestStreak?: number;
+  lastStreakDate?: string | null;
+  streakFreezes?: number;
+  [key: string]: any;
+}
+
+export interface AttendanceRecord {
+  name: string;
+  status: string;
+  time: string;
+}
+
+export interface AttendanceData {
+  date: string;
+  records: Record<string, AttendanceRecord>;
+}
+
+export interface NoteRecord {
+  title: string;
+  content: string;
+  author: string;
+  updatedAt: string;
+}
+
+export interface DailyResetResult {
+  totalReset: number;
+  expiredFastTrack: Array<{ jid: string; name: string }>;
+  demotedRealVip: Array<{ jid: string; name: string; remainingPoints: number }>;
+  renewedRealVip: Array<{ jid: string; name: string; remainingPoints: number; newLimit: number }>;
+}
+
+export interface StreakClaimResult {
+  alreadyClaimed: boolean;
+  streakCount: number;
+  bestStreak: number;
+  bonusPoints: number;
+  totalPoints: number;
+  usedFreeze: boolean;
+  streakFreezes: number;
+  dateKey: string;
+}
+
 const fileWriteQueue = new WriteQueue();
+let configCache: Record<string, any> | null = null;
+let usersCache: Record<string, UserRecord> | null = null;
 
 /**
  * Atomically writes data to a file by writing to a temporary file first,
- * then renaming it to the target file.
+ * saving a .bak snapshot, then renaming it to the target file.
  */
-async function atomicWriteJson(filePath, data) {
+async function atomicWriteJson(filePath: string, data: any) {
   return fileWriteQueue.enqueue(async () => {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const tempPath = `${filePath}.${Date.now()}.${Math.random().toString(36).substring(2, 8)}.tmp`;
+    const backupPath = `${filePath}.bak`;
     const jsonString = JSON.stringify(data, null, 2);
     await fs.promises.writeFile(tempPath, jsonString, 'utf-8');
+    if (fs.existsSync(filePath)) {
+      try {
+        await fs.promises.copyFile(filePath, backupPath);
+      } catch {}
+    }
     await fs.promises.rename(tempPath, filePath);
+
+    if (filePath === CONFIG.PATHS.CONFIG_FILE) {
+      configCache = data;
+    } else if (filePath === CONFIG.PATHS.USERS_FILE) {
+      usersCache = data;
+    }
   });
 }
 
 /**
- * Safely reads JSON from disk. Returns fallback if file doesn't exist or is corrupted.
+ * Safely reads JSON from disk with automatic .bak recovery.
+ * Returns fallback only if neither primary nor backup file exists/is readable.
  */
-async function safeReadJson(filePath, fallback) {
+async function safeReadJson<T>(filePath: string, fallback: T): Promise<T> {
+  const backupPath = `${filePath}.bak`;
+  const tryRead = async (target: string): Promise<T | null> => {
+    if (!fs.existsSync(target)) return null;
+    const content = await fs.promises.readFile(target, 'utf-8');
+    return JSON.parse(content) as T;
+  };
+
   try {
-    if (!fs.existsSync(filePath)) {
-      await atomicWriteJson(filePath, fallback);
-      return fallback;
+    const primary = await tryRead(filePath);
+    if (primary !== null) return primary;
+    const backup = await tryRead(backupPath);
+    if (backup !== null) {
+      console.warn(`[Database] Recovered ${filePath} from backup snapshot.`);
+      await atomicWriteJson(filePath, backup);
+      return backup;
     }
-    const content = await fs.promises.readFile(filePath, 'utf-8');
-    return JSON.parse(content);
-  } catch (err) {
-    console.error(`[Database] Error reading ${filePath}:`, err.message);
+    await atomicWriteJson(filePath, fallback);
+    return fallback;
+  } catch (err: any) {
+    console.error(`[Database] Error reading ${filePath}:`, err?.message || err);
     try {
       if (fs.existsSync(filePath)) {
-        const backupPath = `${filePath}.corrupt.${Date.now()}`;
-        await fs.promises.rename(filePath, backupPath);
-        console.warn(`[Database] Corrupted file backed up to ${backupPath}`);
+        const corruptPath = `${filePath}.corrupt.${Date.now()}`;
+        await fs.promises.rename(filePath, corruptPath);
+        console.warn(`[Database] Corrupted file backed up to ${corruptPath}`);
+      }
+      const backup = await tryRead(backupPath);
+      if (backup !== null) {
+        console.warn(`[Database] Restored ${filePath} from ${backupPath}.`);
+        await atomicWriteJson(filePath, backup);
+        return backup;
       }
       await atomicWriteJson(filePath, fallback);
-    } catch (e) {
-      console.error(`[Database] Failed to recover file ${filePath}:`, e.message);
+    } catch (e: any) {
+      console.error(`[Database] Failed to recover file ${filePath}:`, e?.message || e);
     }
     return fallback;
   }
@@ -97,7 +184,8 @@ const DEFAULT_CONFIG = {
   warnings: {}, // `${chatId}_${jid}` -> count
   afk: {}, // jid -> { reason, time }
   reminders: [], // [ { id, jid, chatId, message, dueAt } ]
-  pendingBroadcasts: {}
+  pendingBroadcasts: {},
+  groupNotes: {} // chatId -> { [slug]: NoteRecord }
 };
 
 /**
@@ -136,6 +224,9 @@ export async function initDatabase() {
   }
   if (!config.reminders) {
     config.reminders = [];
+  }
+  if (!config.groupNotes) {
+    config.groupNotes = {};
   }
 
   // Clear dummy templates if present
@@ -199,8 +290,10 @@ export async function initDatabase() {
 /**
  * Retrieve bot config
  */
-export async function getConfig() {
-  return await safeReadJson(CONFIG.PATHS.CONFIG_FILE, DEFAULT_CONFIG);
+export async function getConfig(): Promise<Record<string, any>> {
+  if (configCache) return configCache;
+  configCache = await safeReadJson(CONFIG.PATHS.CONFIG_FILE, DEFAULT_CONFIG);
+  return configCache;
 }
 
 /**
@@ -385,14 +478,16 @@ export async function getRegisteredGroups() {
 /**
  * Retrieve all users
  */
-export async function getAllUsers() {
-  return await safeReadJson(CONFIG.PATHS.USERS_FILE, {});
+export async function getAllUsers(): Promise<Record<string, UserRecord>> {
+  if (usersCache) return usersCache;
+  usersCache = await safeReadJson<Record<string, UserRecord>>(CONFIG.PATHS.USERS_FILE, {});
+  return usersCache;
 }
 
 /**
  * Default user template
  */
-function createDefaultUser(name = 'Siswa 7A', jid = '') {
+function createDefaultUser(name = 'Siswa 7A', jid = ''): UserRecord {
   let role = CONFIG.ROLES.MEMBER;
   if (jid === CONFIG.ADMINS.ROOT_ADMIN_JID) {
     role = CONFIG.ROLES.ROOT_ADMIN;
@@ -409,7 +504,11 @@ function createDefaultUser(name = 'Siswa 7A', jid = '') {
     customAiLimit: 0,
     aiUsedToday: 0,
     isBanned: false,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    streakCount: 0,
+    bestStreak: 0,
+    lastStreakDate: null,
+    streakFreezes: 1
   };
 }
 
@@ -600,7 +699,7 @@ export async function recordAttendance(jid, name, status = 'Hadir') {
 /**
  * Get today's attendance summary
  */
-export async function getAttendance() {
+export async function getAttendance(): Promise<AttendanceData> {
   const config = await getConfig();
   const today = new Intl.DateTimeFormat('id-ID', {
     dateStyle: 'full',
@@ -614,7 +713,7 @@ export async function getAttendance() {
     };
   }
 
-  return config.absensi;
+  return config.absensi as AttendanceData;
 }
 
 /**
@@ -637,10 +736,10 @@ export async function resetAttendance() {
 /**
  * Daily Reset Logic
  */
-export async function resetDailyLimits() {
+export async function resetDailyLimits(): Promise<DailyResetResult> {
   const users = await getAllUsers();
   const now = Date.now();
-  const result = {
+  const result: DailyResetResult = {
     totalReset: 0,
     expiredFastTrack: [],
     demotedRealVip: [],
@@ -684,4 +783,186 @@ export async function resetDailyLimits() {
 
   await atomicWriteJson(CONFIG.PATHS.USERS_FILE, users);
   return result;
+}
+
+/**
+ * Date helpers for Streak system (Asia/Jakarta YYYY-MM-DD)
+ */
+export function getJakartaDateKey(date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: CONFIG.BOT.TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(date);
+}
+
+function getPreviousDateKey(dateKey: string): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() - 1);
+  return dt.toISOString().slice(0, 10);
+}
+
+function getTwoDaysAgoDateKey(dateKey: string): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() - 2);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Daily Streak Claim
+ */
+export async function claimDailyStreak(jid: string, pushName = 'Siswa 7A'): Promise<StreakClaimResult> {
+  const user = await getUser(jid, pushName);
+  const todayKey = getJakartaDateKey();
+  const yesterdayKey = getPreviousDateKey(todayKey);
+  const twoDaysAgoKey = getTwoDaysAgoDateKey(todayKey);
+
+  const currentStreak = user.streakCount || 0;
+  const currentBest = user.bestStreak || 0;
+  const currentFreezes = user.streakFreezes ?? 1;
+
+  if (user.lastStreakDate === todayKey) {
+    return {
+      alreadyClaimed: true,
+      streakCount: currentStreak,
+      bestStreak: currentBest,
+      bonusPoints: 0,
+      totalPoints: user.points || 0,
+      usedFreeze: false,
+      streakFreezes: currentFreezes,
+      dateKey: todayKey
+    };
+  }
+
+  let newStreak = 1;
+  let usedFreeze = false;
+  let remainingFreezes = currentFreezes;
+
+  if (user.lastStreakDate === yesterdayKey) {
+    newStreak = currentStreak + 1;
+  } else if (user.lastStreakDate === twoDaysAgoKey && currentStreak > 0 && remainingFreezes > 0) {
+    newStreak = currentStreak + 1;
+    remainingFreezes -= 1;
+    usedFreeze = true;
+  }
+
+  const newBest = Math.max(currentBest, newStreak);
+  const bonusPoints = 10 + Math.min(newStreak, 14) * 2;
+  const totalPoints = (user.points || 0) + bonusPoints;
+
+  await updateUser(jid, {
+    streakCount: newStreak,
+    bestStreak: newBest,
+    lastStreakDate: todayKey,
+    streakFreezes: remainingFreezes,
+    points: totalPoints
+  });
+
+  return {
+    alreadyClaimed: false,
+    streakCount: newStreak,
+    bestStreak: newBest,
+    bonusPoints,
+    totalPoints,
+    usedFreeze,
+    streakFreezes: remainingFreezes,
+    dateKey: todayKey
+  };
+}
+
+/**
+ * Buy a Streak Freeze item with points
+ */
+export async function buyStreakFreeze(jid: string, cost = 30) {
+  const user = await getUser(jid);
+  const currentPoints = user.points || 0;
+  if (currentPoints < cost) {
+    return { ok: false, reason: 'insufficient_points', points: currentPoints, freezes: user.streakFreezes ?? 1 };
+  }
+  const newPoints = currentPoints - cost;
+  const newFreezes = (user.streakFreezes ?? 1) + 1;
+  await updateUser(jid, { points: newPoints, streakFreezes: newFreezes });
+  return { ok: true, points: newPoints, freezes: newFreezes };
+}
+
+/**
+ * Streak Leaderboard
+ */
+export async function getStreakLeaderboard(limit = 10) {
+  const users = await getAllUsers();
+  return Object.entries(users)
+    .filter(([_, u]) => !u.isBanned && (u.streakCount || 0) > 0)
+    .map(([jid, u]) => ({
+      jid,
+      phone: jid.split('@')[0],
+      name: u.name,
+      streakCount: u.streakCount || 0,
+      bestStreak: u.bestStreak || 0,
+      lastStreakDate: u.lastStreakDate || null
+    }))
+    .sort((a, b) => b.streakCount - a.streakCount || b.bestStreak - a.bestStreak)
+    .slice(0, limit);
+}
+
+/**
+ * Shared Group Notes System (persisted in config.json)
+ */
+function normalizeNoteKey(title: string): string {
+  return title.trim().toLowerCase().replace(/\s+/g, '-');
+}
+
+export async function addGroupNote(chatId: string, title: string, content: string, author: string): Promise<NoteRecord> {
+  const config = await getConfig();
+  if (!config.groupNotes) config.groupNotes = {};
+  if (!config.groupNotes[chatId]) config.groupNotes[chatId] = {};
+  const key = normalizeNoteKey(title);
+  const record: NoteRecord = {
+    title: title.trim(),
+    content: content.trim(),
+    author,
+    updatedAt: new Date().toISOString()
+  };
+  config.groupNotes[chatId][key] = record;
+  await updateConfig({ groupNotes: config.groupNotes });
+  return record;
+}
+
+export async function listGroupNotes(chatId: string): Promise<NoteRecord[]> {
+  const config = await getConfig();
+  const bucket = config.groupNotes?.[chatId] || {};
+  return Object.values(bucket) as NoteRecord[];
+}
+
+export async function getGroupNote(chatId: string, title: string): Promise<NoteRecord | null> {
+  const config = await getConfig();
+  const key = normalizeNoteKey(title);
+  return (config.groupNotes?.[chatId]?.[key] as NoteRecord) || null;
+}
+
+export async function deleteGroupNote(chatId: string, title: string): Promise<boolean> {
+  const config = await getConfig();
+  const key = normalizeNoteKey(title);
+  if (!config.groupNotes?.[chatId]?.[key]) return false;
+  delete config.groupNotes[chatId][key];
+  await updateConfig({ groupNotes: config.groupNotes });
+  return true;
+}
+
+/**
+ * Get Database Cache & Persistence Stats
+ */
+export async function getDatabaseStats() {
+  const [config, users] = await Promise.all([getConfig(), getAllUsers()]);
+  return {
+    usersCount: Object.keys(users).length,
+    registeredGroupsCount: (config.registeredGroups || []).length,
+    remindersCount: (config.reminders || []).length,
+    notesCount: Object.values(config.groupNotes || {}).reduce((acc: number, bucket: any) => acc + Object.keys(bucket || {}).length, 0),
+    dataDir: CONFIG.PATHS.DATA_DIR,
+    authDir: CONFIG.PATHS.AUTH_DIR,
+    cacheActive: Boolean(configCache && usersCache)
+  };
 }

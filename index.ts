@@ -14,13 +14,18 @@ import {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  downloadMediaMessage
+  downloadMediaMessage,
+  proto
 } from '@whiskeysockets/baileys';
+import {
+  installSoundStickerCodec,
+  attachSoundStickerReceiver,
+  sendSoundSticker
+} from 'wa-sound-sticker';
 import pino from 'pino';
 import qrcodeTerminal from 'qrcode-terminal';
 import cron from 'node-cron';
 import sharp from 'sharp';
-import NodeCache from 'node-cache';
 import ffmpegStatic from 'ffmpeg-static';
 import ffmpeg from 'fluent-ffmpeg';
 import { promisify } from 'util';
@@ -41,43 +46,87 @@ import { aiService } from './aiService.ts';
 import * as games from './games.ts';
 import { sevnix } from './sevnix.ts';
 import { uno } from './uno.ts';
+import { msgRetryCounterCache } from './cacheStore.ts';
 
-// Cache for retrying decryption and preventing Bad MAC loops
-const msgRetryCounterCache = new NodeCache({ stdTTL: 5 * 60, checkperiod: 60 });
+// Install native WhatsApp sound sticker protobuf codec (field 134) once at boot
+installSoundStickerCodec(proto);
 
 // Active socket instance tracking
-let activeSock = null;
-let reconnectTimer = null;
+let activeSock: any = null;
+let detachSoundReceiver: (() => void) | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let cronJobsStarted = false;
+let isShuttingDown = false;
+const botStartedAt = Date.now();
 
-createServer((request, response) => {
+const statusServer = createServer(async (request, response) => {
   if (request.url !== '/api/status') {
     response.writeHead(404).end();
     return;
   }
+  const dbStats = await db.getDatabaseStats().catch(() => null);
   response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  response.end(JSON.stringify({ connected: activeSock?.ws?.readyState === 1, checkedAt: new Date().toISOString() }));
-}).listen(Number(process.env.STATUS_PORT || 3000), '0.0.0.0', () => {
+  response.end(JSON.stringify({
+    connected: activeSock?.ws?.readyState === 1,
+    uptimeSec: Math.floor((Date.now() - botStartedAt) / 1000),
+    runtime: (globalThis as any).Bun ? `Bun ${(globalThis as any).Bun.version}` : `Node ${process.version}`,
+    cache: msgRetryCounterCache.getStatsSummary(),
+    database: dbStats,
+    checkedAt: new Date().toISOString()
+  }));
+});
+
+statusServer.on('error', (err: any) => {
+  if (err?.code === 'EADDRINUSE') {
+    console.warn(`[WEB] Port ${process.env.STATUS_PORT || 3000} already in use; status API skipped.`);
+    return;
+  }
+  console.error('[WEB] Status server error:', err?.message || err);
+});
+
+statusServer.listen(Number(process.env.STATUS_PORT || 3000), '0.0.0.0', () => {
   console.log(`[WEB] Status API listening on port ${process.env.STATUS_PORT || 3000}`);
 });
 
-function scheduleReconnect(delayMs) {
-  if (reconnectTimer) return;
+function scheduleReconnect(delayMs?: number) {
+  if (isShuttingDown || reconnectTimer) return;
   const delay = delayMs ?? Math.min(5000 * (2 ** reconnectAttempt++), 60000);
   console.warn(`[BAILEYS] Reconnect scheduled in ${Math.round(delay / 1000)}s`);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     startBot().catch((error) => {
-      console.error('[BAILEYS] Reconnect startup failed:', error.message);
+      console.error('[BAILEYS] Reconnect startup failed:', error?.message || error);
       scheduleReconnect();
     });
   }, delay);
 }
 
+function gracefulShutdown(signal: string) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`\n[SYSTEM] Received ${signal}. Flushing cache and shutting down cleanly...`);
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (detachSoundReceiver) {
+    try { detachSoundReceiver(); } catch {}
+    detachSoundReceiver = null;
+  }
+  msgRetryCounterCache.flushSync();
+  try { activeSock?.end?.(); } catch {}
+  try { statusServer.close(); } catch {}
+  setTimeout(() => process.exit(0), 250);
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
 // Suppress unhandled libsignal Bad MAC errors from crashing process
 process.on('unhandledRejection', (reason) => {
-  if (reason?.message?.includes('Bad MAC') || reason?.message?.includes('Failed to decrypt')) {
+  const message = reason instanceof Error ? reason.message : String(reason || '');
+  if (message.includes('Bad MAC') || message.includes('Failed to decrypt')) {
     return;
   }
   console.error('[UNHANDLED REJECTION]', reason);
@@ -316,10 +365,16 @@ async function startBot() {
   }
 
   if (activeSock) {
+    if (detachSoundReceiver) {
+      try { detachSoundReceiver(); } catch {}
+      detachSoundReceiver = null;
+    }
     activeSock.ev.removeAllListeners();
     try { activeSock.end(); } catch {}
     activeSock = null;
   }
+
+  installSoundStickerCodec(proto);
 
   const sock = makeWASocket({
     version,
@@ -329,7 +384,7 @@ async function startBot() {
     browser: ['7A Intelligence', 'Chrome', '1.0.0'],
     generateHighQualityLinkPreview: true,
     syncFullHistory: false,
-    msgRetryCounterCache,
+    msgRetryCounterCache: msgRetryCounterCache.raw,
     getMessage: async () => undefined,
     defaultQueryTimeoutMs: undefined,
     connectTimeoutMs: 60000,
@@ -337,6 +392,16 @@ async function startBot() {
     markOnlineOnConnect: false
   });
   activeSock = sock;
+
+  // Listen for inbound native WhatsApp sound stickers (field 134)
+  detachSoundReceiver = await attachSoundStickerReceiver(sock, {
+    onSoundSticker: async ({ stickerBuffer, audioBuffer, emojis, audioSeconds, chatJid }: any) => {
+      console.log(`🔊 [SOUND STICKER IN] ${chatJid} | emojis=${emojis?.join('') || '🔊'} | webp=${stickerBuffer?.length || 0}B | ogg=${audioBuffer?.length || 0}B (${audioSeconds || 0}s)`);
+    },
+    onError: (error: any) => {
+      console.warn('[SOUND STICKER IN] Failed to decode:', error?.message || error);
+    }
+  });
 
   sock.ev.on('creds.update', () => { saveCreds(); });
 
@@ -363,11 +428,13 @@ async function startBot() {
     }
 
     if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const disconnectError = lastDisconnect?.error as any;
+      const statusCode = disconnectError?.output?.statusCode;
       console.warn(`[BAILEYS] ⚠️ [${getLogTimestamp()}] Koneksi terputus dengan status: ${statusCode}`);
 
       if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.badSession) {
-        console.error('[BAILEYS] Session is invalid/logged out. Re-link this device; auth data was preserved.');
+        console.error('[BAILEYS] Sesi WhatsApp tidak valid / logged out (401/500). Jalankan `bun run clean-auth` lalu restart bot untuk scan QR baru.');
+        msgRetryCounterCache.flushSync();
         return;
       }
 
@@ -462,18 +529,20 @@ async function startBot() {
       if (!settings.welcomeMsg) return;
 
       if (action === 'add') {
-        for (const jid of participants) {
+        for (const participant of participants) {
+          const jid = typeof participant === 'string' ? participant : participant.id;
           try {
             await sock.sendMessage(id, {
               text: `👋 *Selamat Datang di Grup Kelas 7A!* 🎉\n\nHalo @${jid.split('@')[0]}! Kami senang kamu bergabung.\n\n🤖 Ketik *!menu* untuk melihat semua fitur bot 7AI.\n📚 Semangat belajar bersama kelas 7A!\n\n${CONFIG.COPYRIGHT.TEXT}`,
               mentions: [jid]
             });
-          } catch (e) { console.warn(`[WELCOME] Gagal kirim welcome ke ${jid}:`, e.message); }
+          } catch (e: any) { console.warn(`[WELCOME] Gagal kirim welcome ke ${jid}:`, e?.message || e); }
         }
       }
 
       if (action === 'remove') {
-        for (const jid of participants) {
+        for (const participant of participants) {
+          const jid = typeof participant === 'string' ? participant : participant.id;
           try {
             await sock.sendMessage(id, {
               text: `👋 *@${jid.split('@')[0]} telah meninggalkan grup.*\n\nSemoga sukses dan sampai jumpa lagi! 🙏`,
@@ -784,10 +853,26 @@ Halo, *${pushName}*! 👋
 • \`!zodiak <nama>\` : Cek karakter zodiak & tips belajar
 • \`!dadu\` / \`!koin\` : Lempar dadu & koin keberuntungan
 
-🎨 *MEDIA*
+🎨 *MEDIA & STIKER BERSUARA*
 • \`!sticker\` / \`!s\` : Buat stiker gambar/GIF/video
-• 🔊 *Stiker dengan Suara* : Kirim/reply video (maks 15 dtk) dengan \`!sticker\`, bot otomatis menghasilkan stiker animasi + voice note suaranya!
+• \`!stikeraudio\` / \`!saudio\` / \`!stickersound\` : Buat **Stiker Audio** *Native WhatsApp*!
+  - Reply audio/voice note (opsional + teks label): \`!stikeraudio [label]\`
+  - Reply video pendek: \`!stikeraudio\` atau \`!sticker\`
+  - Reply audio sambil lampirkan gambar/video/GIF: \`!stikeraudio\`
+  - Reply gambar/video + URL audio/MyInstants: \`!stikeraudio https://...\`
 • Metadata Paket: *KaProject Labs | 7AI*
+
+🔥 *STREAK HARIAN*
+• \`!daily\` / \`!claim\` : Klaim streak & bonus poin harian
+• \`!streak\` : Cek streak & jumlah freeze kamu
+• \`!streaktop\` : Papan peringkat streak tertinggi
+• \`!belifreeze\` : Beli 1 Streak Freeze (30 Poin)
+
+🆕 *FITUR BARU KELAS*
+• \`!poll <tanya> | <opsi1> | <opsi2>\` : Buat polling WhatsApp
+• \`!note add <judul> | <isi>\` : Simpan catatan grup
+• \`!note list\` / \`!note get <judul>\` / \`!note del <judul>\`
+• \`!status\` / \`!ping\` : Cek status bot, cache & database
 
 🎭 *MOOD TRACKER*
 • \`!mood <perasaan> [catatan]\` : Catat mood harianmu
@@ -877,22 +962,28 @@ ${CONFIG.COPYRIGHT.TEXT}`;
         case 'stiker':
         case 'stickersound':
         case 'stickersuara':
+        case 'stikeraudio':
+        case 'stickeraudio':
+        case 'saudio':
+        case 'audiosticker':
         case 'ssound': {
           const isDirectImage   = msg.message?.imageMessage;
           const isDirectVideo   = msg.message?.videoMessage;
           const isDirectAudio   = msg.message?.audioMessage;
-          const isDirectGif     = isDirectImage && msg.message.imageMessage?.gifPlayback;
+          const isDirectGif     = Boolean(isDirectVideo?.gifPlayback);
           const quotedCtx       = msg.message?.extendedTextMessage?.contextInfo;
           const isQuotedImage   = quotedCtx?.quotedMessage?.imageMessage;
           const isQuotedVideo   = quotedCtx?.quotedMessage?.videoMessage;
           const isQuotedAudio   = quotedCtx?.quotedMessage?.audioMessage;
           const isQuotedSticker = quotedCtx?.quotedMessage?.stickerMessage;
 
-          const hasMedia = isDirectImage || isDirectVideo || isQuotedImage || isQuotedVideo || isQuotedSticker || isQuotedAudio;
+          const hasVisualMedia = Boolean(isDirectImage || isDirectVideo || isQuotedImage || isQuotedVideo || isQuotedSticker);
+          const hasAudioMedia = Boolean(isDirectAudio || isQuotedAudio);
+          const hasMedia = hasVisualMedia || hasAudioMedia;
 
           if (!hasMedia) {
             await sock.sendMessage(chatId, {
-              text: `⚠️ *Format Salah!*\n\nKirim atau reply:\n• 🖼️ *Gambar* → Stiker statis\n• 🎞️ *GIF / Video* → Stiker bergerak\n• 🔊 *Stiker Bersuara*:\n  - Balas video pendek dengan \`!sticker\`\n  - Atau balas gambar/stiker yang disertai audio dengan \`!stickersound\`\n\n_Semua stiker otomatis diberi paket EXIF KaProject Labs & 7AI!_`
+              text: `⚠️ *Format Salah!*\n\nKirim atau reply:\n• 🖼️ *Gambar* → Stiker statis\n• 🎞️ *GIF / Video* → Stiker bergerak\n• 🔊 *Stiker Audio (\`!stikeraudio\` / \`!saudio\`)*:\n  - Reply **audio / voice note** (bisa tambah label: \`!stikeraudio Keren!\`)\n  - Reply **video pendek** dengan \`!stikeraudio\` / \`!sticker\`\n  - Lampirkan **gambar/video** sambil reply **audio**\n  - Reply gambar/video + URL HTTPS/MyInstants: \`!stikeraudio https://...\`\n\n_Semua stiker otomatis diberi paket EXIF KaProject Labs & 7AI!_`
             }, { quoted: msg });
             return;
           }
@@ -900,22 +991,56 @@ ${CONFIG.COPYRIGHT.TEXT}`;
           try {
             await sock.sendMessage(chatId, { text: `⏳ Memproses stiker (*KaProject Labs | 7AI*)...` }, { quoted: msg });
 
-            // 1. Tentukan target media gambar/video/stiker
-            let targetMediaMsg = msg;
-            if (isQuotedImage || isQuotedVideo || isQuotedSticker) {
-              targetMediaMsg = {
-                key: {
-                  remoteJid: chatId,
-                  id: quotedCtx.stanzaId,
-                  participant: quotedCtx.participant
-                },
-                message: quotedCtx.quotedMessage
-              };
-            }
+            const wantsSoundSticker = [
+              'stickersound', 'stickersuara', 'stikeraudio',
+              'stickeraudio', 'saudio', 'audiosticker', 'ssound'
+            ].includes(command);
+            const audioUrlArg = args.find((a) => /^https:\/\//i.test(a));
+            const audioLabel = args.filter((a) => !/^https:\/\//i.test(a)).join(' ').trim().slice(0, 28) || 'STIKER AUDIO';
+            const escapeXml = (s: string) => s
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;')
+              .replace(/'/g, '&apos;');
 
-            // Download media gambar/video
-            const mediaBuffer = await downloadMediaMessage(targetMediaMsg, 'buffer', {},
-              { logger, reuploadRequest: sock.updateMediaMessage });
+            // 1. Download visual media jika ada; jika audio-only buat cover 512x512 otomatis
+            let targetMediaMsg = msg;
+            let mediaBuffer: Buffer;
+            if (hasVisualMedia) {
+              if (!isDirectImage && !isDirectVideo && (isQuotedImage || isQuotedVideo || isQuotedSticker)) {
+                targetMediaMsg = {
+                  key: {
+                    remoteJid: chatId,
+                    id: quotedCtx.stanzaId,
+                    participant: quotedCtx.participant
+                  },
+                  message: quotedCtx.quotedMessage
+                };
+              }
+              mediaBuffer = await downloadMediaMessage(targetMediaMsg, 'buffer', {},
+                { logger, reuploadRequest: sock.updateMediaMessage }) as Buffer;
+            } else {
+              const svgCover = `<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="50%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="72" fill="url(#bg)"/>
+  <circle cx="256" cy="215" r="98" fill="rgba(255,255,255,0.12)" stroke="#5eead4" stroke-width="6"/>
+  <rect x="195" y="182" width="46" height="66" rx="8" fill="#f8fafc"/>
+  <polygon points="232,182 288,148 288,282 232,248" fill="#f8fafc"/>
+  <path d="M306,184 Q326,215 306,246" fill="none" stroke="#5eead4" stroke-width="10" stroke-linecap="round"/>
+  <path d="M324,162 Q358,215 324,268" fill="none" stroke="#99f6e4" stroke-width="8" stroke-linecap="round"/>
+  <rect x="86" y="346" width="340" height="62" rx="31" fill="rgba(15,23,42,0.55)"/>
+  <text x="256" y="387" font-family="Arial, sans-serif" font-size="28" font-weight="bold" fill="#f8fafc" text-anchor="middle">${escapeXml(audioLabel)}</text>
+  <text x="256" y="454" font-family="Arial, sans-serif" font-size="20" fill="#cbd5e1" text-anchor="middle">7AI • KaProject Labs</text>
+</svg>`;
+              mediaBuffer = await sharp(Buffer.from(svgCover)).png().toBuffer();
+            }
 
             // ── EXIF Metadata Injector (Sticker Pack Name & Publisher ala Sticker.ly) ──
             const addExifMetadata = (webpBuffer, packName = 'KaProject Labs', publisher = '7AI') => {
@@ -974,16 +1099,18 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               }
             };
 
-            const isAnimated = isDirectGif ||
-              (isDirectVideo) ||
-              (isQuotedVideo) ||
-              (isQuotedImage && quotedCtx?.quotedMessage?.imageMessage?.gifPlayback);
-
-            let stickerBuffer;
-            let audioBuffer = null;
-
-            // Jika mereply audio bersamaan dengan gambar statis
-            if (isQuotedAudio) {
+            const isAnimated = Boolean(
+              isDirectGif ||
+              isDirectVideo ||
+              isQuotedVideo ||
+              quotedCtx?.quotedMessage?.videoMessage?.gifPlayback
+            );
+            let audioBuffer: Buffer | null = null;
+            if (isDirectAudio) {
+              try {
+                audioBuffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }) as Buffer;
+              } catch (e: any) { console.warn('Gagal unduh audio langsung:', e?.message || e); }
+            } else if (isQuotedAudio) {
               const audioTarget = {
                 key: {
                   remoteJid: chatId,
@@ -993,9 +1120,67 @@ ${CONFIG.COPYRIGHT.TEXT}`;
                 message: quotedCtx.quotedMessage
               };
               try {
-                audioBuffer = await downloadMediaMessage(audioTarget, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-              } catch (e) { console.warn('Gagal unduh audio balasan:', e.message); }
+                audioBuffer = await downloadMediaMessage(audioTarget, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }) as Buffer;
+              } catch (e: any) { console.warn('Gagal unduh audio balasan:', e?.message || e); }
             }
+
+            // ── NATIVE WHATSAPP SOUND STICKER (protobuf field 134 + EXIF 0x5741) ──
+            const canUseNativeSound = (
+              (isDirectVideo || isQuotedVideo) ||
+              Boolean(audioBuffer && audioBuffer.length > 0) ||
+              Boolean(audioUrlArg) ||
+              wantsSoundSticker
+            );
+
+            if (canUseNativeSound && (isDirectVideo || isQuotedVideo || audioBuffer || audioUrlArg)) {
+              const tmpId = randomBytes(6).toString('hex');
+              const tmpFiles: string[] = [];
+              try {
+                const srcExt = (isDirectVideo || isQuotedVideo)
+                  ? ((msg.message?.videoMessage?.mimetype || targetMediaMsg.message?.videoMessage?.mimetype || 'video/mp4').includes('webm') ? '.webm' : '.mp4')
+                  : (isQuotedSticker ? '.webp' : '.png');
+                const tmpVisualPath = path.resolve(tmpdir(), `7ai_ss_vis_${tmpId}${srcExt}`);
+                await writeFile(tmpVisualPath, mediaBuffer);
+                tmpFiles.push(tmpVisualPath);
+
+                let tmpAudioPath: string | undefined;
+                if (audioBuffer && audioBuffer.length > 0) {
+                  tmpAudioPath = path.resolve(tmpdir(), `7ai_ss_aud_${tmpId}.mp3`);
+                  await writeFile(tmpAudioPath, audioBuffer);
+                  tmpFiles.push(tmpAudioPath);
+                }
+
+                const sent = await sendSoundSticker(sock, chatId, {
+                  filePath: tmpVisualPath,
+                  audioPath: tmpAudioPath,
+                  audioUrl: !tmpAudioPath ? audioUrlArg : undefined,
+                  useVideoAudio: Boolean(!tmpAudioPath && !audioUrlArg && (isDirectVideo || isQuotedVideo)),
+                  packName: 'KaProject Labs',
+                  publisher: '7AI',
+                  emojis: ['🔊'],
+                  quoted: msg,
+                  logger
+                });
+
+                if (sent.hasAudio) {
+                  console.log(`🔊 [SOUND STICKER] Native sound sticker terkirim (webp=${(sent.webpBytes / 1024).toFixed(1)}KB, ogg=${(sent.audioBytes / 1024).toFixed(1)}KB, ${sent.audioSeconds}s) untuk ${pushName}`);
+                  break;
+                }
+                console.log(`🎨 [STICKER] Video tanpa trek audio, terkirim sebagai stiker animasi biasa untuk ${pushName}`);
+                break;
+              } catch (soundErr: any) {
+                console.warn('[SOUND STICKER FALLBACK]', soundErr?.message || soundErr);
+                if (wantsSoundSticker && !isDirectVideo && !isQuotedVideo) {
+                  throw soundErr;
+                }
+              } finally {
+                for (const fp of tmpFiles) {
+                  try { await unlink(fp); } catch {}
+                }
+              }
+            }
+
+            let stickerBuffer;
 
             if (isAnimated) {
               // ── ANIMATED path: FFmpeg to WebP ──
@@ -1208,9 +1393,9 @@ ${CONFIG.COPYRIGHT.TEXT}`;
           }
 
           const avg = (weekLogs.reduce((s, e) => s + e.score, 0) / weekLogs.length).toFixed(1);
-          const freq = {};
+          const freq: Record<string, number> = {};
           weekLogs.forEach(e => { freq[e.mood] = (freq[e.mood] || 0) + 1; });
-          const sorted = Object.entries(freq).sort((a, b) => b[1] - a[1]);
+          const sorted = Object.entries(freq).sort((a, b) => Number(b[1]) - Number(a[1]));
           const topMoods = sorted.slice(0, 3).map(([m, c]) => `• ${m}: ${c}x`).join('\n');
 
           const bar = ['😤', '😕', '😐', '🙂', '😄'];
@@ -2447,6 +2632,149 @@ ${CONFIG.COPYRIGHT.TEXT}`;
           if (!targetJid) { await sock.sendMessage(chatId, { text: `⚠️ Contoh: \`!resetwarn @user\`` }, { quoted: msg }); return; }
           await db.resetWarnings(chatId, targetJid);
           await sock.sendMessage(chatId, { text: `✅ Peringatan untuk *@${targetJid.split('@')[0]}* berhasil direset.`, mentions: [targetJid] }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // STREAK SYSTEM (!daily, !claim, !streak, !streaktop, !belifreeze)
+        // ----------------------------------------------------------
+        case 'daily':
+        case 'claim': {
+          const streakRes = await db.claimDailyStreak(senderJid, pushName);
+          if (streakRes.alreadyClaimed) {
+            await sock.sendMessage(chatId, {
+              text: `🔥 *STREAK HARI INI SUDAH DIKLAIM!*\n\n• Streak Aktif: *${streakRes.streakCount} hari*\n• Rekor Terbaik: *${streakRes.bestStreak} hari*\n• Streak Freeze: *${streakRes.streakFreezes}*\n\n_Kembali lagi besok untuk lanjutkan streak kamu!_`
+            }, { quoted: msg });
+            break;
+          }
+          const freezeNote = streakRes.usedFreeze ? `\n🧊 *1 Streak Freeze otomatis terpakai* untuk menyelamatkan streak kamu!` : '';
+          await sock.sendMessage(chatId, {
+            text: `🔥 *CHECK-IN STREAK BERHASIL!*\n\n• Streak Sekarang: *${streakRes.streakCount} hari*\n• Rekor Terbaik: *${streakRes.bestStreak} hari*\n• Bonus Poin: *+${streakRes.bonusPoints} Poin*\n• Total Poin: *${streakRes.totalPoints} Poin*\n• Streak Freeze: *${streakRes.streakFreezes}*${freezeNote}`
+          }, { quoted: msg });
+          break;
+        }
+
+        case 'streak': {
+          const u = await db.getUser(senderJid, pushName);
+          const todayKey = db.getJakartaDateKey();
+          const claimedToday = u.lastStreakDate === todayKey;
+          await sock.sendMessage(chatId, {
+            text: `🔥 *STATISTIK STREAK — ${pushName}*\n\n• Streak Saat Ini: *${u.streakCount || 0} hari*\n• Rekor Terbaik: *${u.bestStreak || 0} hari*\n• Streak Freeze: *${u.streakFreezes ?? 1}*\n• Status Hari Ini: ${claimedToday ? '✅ Sudah check-in' : '⏳ Belum check-in (ketik `!daily`)'}\n\n_Gunakan \`!belifreeze\` untuk beli 1 freeze (30 poin)._`
+          }, { quoted: msg });
+          break;
+        }
+
+        case 'streaktop':
+        case 'topstreak': {
+          const topStreaks = await db.getStreakLeaderboard(10);
+          if (topStreaks.length === 0) {
+            await sock.sendMessage(chatId, { text: `🔥 Belum ada data streak. Jadilah yang pertama dengan \`!daily\`!` }, { quoted: msg });
+            break;
+          }
+          const lines = topStreaks.map((item, idx) => `${idx + 1}. 🔥 *${item.name}* — *${item.streakCount} hari* (Best: ${item.bestStreak})`).join('\n');
+          await sock.sendMessage(chatId, { text: `🏆 *TOP 10 STREAK 7AI*\n────────────────────────────\n${lines}` }, { quoted: msg });
+          break;
+        }
+
+        case 'belifreeze': {
+          const buyRes = await db.buyStreakFreeze(senderJid, 30);
+          if (!buyRes.ok) {
+            await sock.sendMessage(chatId, {
+              text: `⚠️ Poin belum cukup! Harga *1 Streak Freeze* = *30 Poin*.\nPoin kamu saat ini: *${buyRes.points} Poin*.`
+            }, { quoted: msg });
+            break;
+          }
+          await sock.sendMessage(chatId, {
+            text: `🧊 *Streak Freeze berhasil dibeli!*\n\n• Sisa Poin: *${buyRes.points} Poin*\n• Total Freeze: *${buyRes.freezes}*`
+          }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // NEW: NATIVE WHATSAPP POLL (!poll pertanyaan | opsi1 | opsi2)
+        // ----------------------------------------------------------
+        case 'poll': {
+          const parts = fullText.split('|').map((s) => s.trim()).filter(Boolean);
+          if (parts.length < 3) {
+            await sock.sendMessage(chatId, {
+              text: `⚠️ Format salah!\nContoh: \`!poll Mau belajar apa? | MTK | IPA | Bahasa Inggris\``
+            }, { quoted: msg });
+            break;
+          }
+          const pollName = parts[0];
+          const pollValues = parts.slice(1, 13);
+          await sock.sendMessage(chatId, {
+            poll: {
+              name: pollName,
+              values: pollValues,
+              selectableCount: 1
+            }
+          });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // NEW: SHARED GROUP NOTES (!note add/list/get/del)
+        // ----------------------------------------------------------
+        case 'note': {
+          const sub = (args[0] || '').toLowerCase();
+          const restText = args.slice(1).join(' ').trim();
+
+          if (sub === 'add') {
+            const sepIdx = restText.indexOf('|');
+            if (sepIdx === -1) {
+              await sock.sendMessage(chatId, { text: `⚠️ Contoh: \`!note add Rumus Luas | L = p x l\`` }, { quoted: msg });
+              break;
+            }
+            const title = restText.slice(0, sepIdx).trim();
+            const content = restText.slice(sepIdx + 1).trim();
+            if (!title || !content) {
+              await sock.sendMessage(chatId, { text: `⚠️ Judul dan isi catatan wajib diisi.` }, { quoted: msg });
+              break;
+            }
+            const saved = await db.addGroupNote(chatId, title, content, pushName);
+            await sock.sendMessage(chatId, { text: `📝 Catatan *${saved.title}* tersimpan di database!` }, { quoted: msg });
+          } else if (sub === 'list') {
+            const notes = await db.listGroupNotes(chatId);
+            if (!notes.length) {
+              await sock.sendMessage(chatId, { text: `📝 Belum ada catatan di grup ini. Tambah dengan \`!note add Judul | Isi\`.` }, { quoted: msg });
+              break;
+            }
+            const list = notes.map((n, i) => `${i + 1}. *${n.title}* — _oleh ${n.author}_`).join('\n');
+            await sock.sendMessage(chatId, { text: `📚 *DAFTAR CATATAN GRUP*\n────────────────────────────\n${list}\n\nLihat isi: \`!note get <judul>\`` }, { quoted: msg });
+          } else if (sub === 'get') {
+            const found = await db.getGroupNote(chatId, restText);
+            if (!found) {
+              await sock.sendMessage(chatId, { text: `❌ Catatan "${restText}" tidak ditemukan.` }, { quoted: msg });
+              break;
+            }
+            await sock.sendMessage(chatId, { text: `📝 *${found.title}*\n────────────────────────────\n${found.content}\n\n_Oleh ${found.author}_` }, { quoted: msg });
+          } else if (sub === 'del') {
+            const deleted = await db.deleteGroupNote(chatId, restText);
+            await sock.sendMessage(chatId, { text: deleted ? `🗑️ Catatan *${restText}* dihapus.` : `❌ Catatan "${restText}" tidak ditemukan.` }, { quoted: msg });
+          } else {
+            await sock.sendMessage(chatId, { text: `📝 *Perintah Catatan:*\n• \`!note add <judul> | <isi>\`\n• \`!note list\`\n• \`!note get <judul>\`\n• \`!note del <judul>\`` }, { quoted: msg });
+          }
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // NEW: BOT HEALTH / PERSISTENCE STATUS (!ping, !status)
+        // ----------------------------------------------------------
+        case 'ping':
+        case 'status': {
+          const uptimeSec = Math.floor((Date.now() - botStartedAt) / 1000);
+          const hours = Math.floor(uptimeSec / 3600);
+          const mins = Math.floor((uptimeSec % 3600) / 60);
+          const secs = uptimeSec % 60;
+          const memMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+          const dbStats = await db.getDatabaseStats();
+          const cacheStats = msgRetryCounterCache.getStatsSummary();
+          const runtimeLabel = (globalThis as any).Bun ? `Bun ${(globalThis as any).Bun.version}` : `Node ${process.version}`;
+
+          await sock.sendMessage(chatId, {
+            text: `🟢 *STATUS BOT 7AI*\n────────────────────────────\n• Runtime: *${runtimeLabel}*\n• Uptime: *${hours}j ${mins}m ${secs}d*\n• Memori RSS: *${memMb} MB*\n• Database Cache: *${dbStats.cacheActive ? 'Aktif' : 'Cold'}*\n• Users Tersimpan: *${dbStats.usersCount}*\n• Grup Terdaftar: *${dbStats.registeredGroupsCount}*\n• Catatan Grup: *${dbStats.notesCount}*\n• Runtime Cache Keys: *${cacheStats.keys}* (restored: ${cacheStats.restoredOnBoot})`
+          }, { quoted: msg });
           break;
         }
 

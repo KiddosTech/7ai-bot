@@ -29,6 +29,8 @@ const COLOR_CODES = {
 };
 
 class UnoEngine {
+  games: Map<string, any>;
+
   constructor() {
     this.games = new Map(); // chatId -> UnoGame
   }

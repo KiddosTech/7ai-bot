@@ -8,3 +8,7 @@ baileys_auth/
 auth_info/
 session/
 *.log
+data/cache/
+data/*.bak
+data/*.tmp
+data/*.corrupt.*
