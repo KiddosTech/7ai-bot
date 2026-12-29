@@ -30,14 +30,31 @@ import ffmpegStatic from 'ffmpeg-static';
 import ffmpeg from 'fluent-ffmpeg';
 import { promisify } from 'util';
 import { exec } from 'child_process';
-import { tmpdir } from 'os';
+import {
+  tmpdir,
+  hostname as osHostname,
+  platform as osPlatform,
+  arch as osArch,
+  release as osRelease,
+  cpus as osCpus,
+  totalmem as osTotalmem,
+  freemem as osFreemem,
+  loadavg as osLoadavg
+} from 'os';
 import path from 'path';
 import { randomBytes } from 'crypto';
 import { writeFile, readFile, unlink } from 'fs/promises';
 import { existsSync } from 'fs';
 import { createServer } from 'http';
 
-ffmpeg.setFfmpegPath(ffmpegStatic);
+const ffmpegBin = typeof ffmpegStatic === 'string' ? ffmpegStatic : '';
+if (ffmpegBin) {
+  ffmpeg.setFfmpegPath(ffmpegBin);
+  const ffmpegDir = path.dirname(ffmpegBin);
+  if (ffmpegDir && !(process.env.PATH || '').includes(ffmpegDir)) {
+    process.env.PATH = `${ffmpegDir}${path.delimiter}${process.env.PATH || ''}`;
+  }
+}
 const execAsync = promisify(exec);
 
 import { CONFIG } from './config.ts';
@@ -1125,14 +1142,14 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             }
 
             // ── NATIVE WHATSAPP SOUND STICKER (protobuf field 134 + EXIF 0x5741) ──
+            const hasAnyAudioSource = Boolean(audioBuffer && audioBuffer.length > 0) || Boolean(audioUrlArg);
             const canUseNativeSound = (
               (isDirectVideo || isQuotedVideo) ||
-              Boolean(audioBuffer && audioBuffer.length > 0) ||
-              Boolean(audioUrlArg) ||
+              hasAnyAudioSource ||
               wantsSoundSticker
             );
 
-            if (canUseNativeSound && (isDirectVideo || isQuotedVideo || audioBuffer || audioUrlArg)) {
+            if (canUseNativeSound && (isDirectVideo || isQuotedVideo || hasAnyAudioSource)) {
               const tmpId = randomBytes(6).toString('hex');
               const tmpFiles: string[] = [];
               try {
@@ -1145,7 +1162,21 @@ ${CONFIG.COPYRIGHT.TEXT}`;
 
                 let tmpAudioPath: string | undefined;
                 if (audioBuffer && audioBuffer.length > 0) {
-                  tmpAudioPath = path.resolve(tmpdir(), `7ai_ss_aud_${tmpId}.mp3`);
+                  const audioMime = (
+                    isDirectAudio?.mimetype ||
+                    isQuotedAudio?.mimetype ||
+                    'audio/ogg'
+                  ).toLowerCase();
+                  const audExt = audioMime.includes('ogg') || audioMime.includes('opus')
+                    ? '.ogg'
+                    : audioMime.includes('mp4') || audioMime.includes('m4a') || audioMime.includes('aac')
+                      ? '.m4a'
+                      : audioMime.includes('wav')
+                        ? '.wav'
+                        : audioMime.includes('webm')
+                          ? '.webm'
+                          : '.mp3';
+                  tmpAudioPath = path.resolve(tmpdir(), `7ai_ss_aud_${tmpId}${audExt}`);
                   await writeFile(tmpAudioPath, audioBuffer);
                   tmpFiles.push(tmpAudioPath);
                 }
@@ -1164,15 +1195,20 @@ ${CONFIG.COPYRIGHT.TEXT}`;
 
                 if (sent.hasAudio) {
                   console.log(`🔊 [SOUND STICKER] Native sound sticker terkirim (webp=${(sent.webpBytes / 1024).toFixed(1)}KB, ogg=${(sent.audioBytes / 1024).toFixed(1)}KB, ${sent.audioSeconds}s) untuk ${pushName}`);
-                  break;
+                } else {
+                  console.log(`🎨 [STICKER] Video tanpa trek audio, terkirim sebagai stiker animasi biasa untuk ${pushName}`);
                 }
-                console.log(`🎨 [STICKER] Video tanpa trek audio, terkirim sebagai stiker animasi biasa untuk ${pushName}`);
                 break;
               } catch (soundErr: any) {
-                console.warn('[SOUND STICKER FALLBACK]', soundErr?.message || soundErr);
-                if (wantsSoundSticker && !isDirectVideo && !isQuotedVideo) {
-                  throw soundErr;
-                }
+                const errMsg = soundErr?.message || String(soundErr);
+                console.error('[SOUND STICKER ERROR]', errMsg);
+                const hint = /ENOENT|ffmpeg|ffprobe/i.test(errMsg)
+                  ? '\n\n💡 Pastikan `ffmpeg` & `ffprobe` terinstall di server (`sudo apt install -y ffmpeg`).'
+                  : '';
+                await sock.sendMessage(chatId, {
+                  text: `❌ Gagal membuat **Stiker Audio Native**:\n\`${errMsg}\`${hint}\n\n_Tidak mengirim VN terpisah agar file tidak korup._`
+                }, { quoted: msg });
+                break;
               } finally {
                 for (const fp of tmpFiles) {
                   try { await unlink(fp); } catch {}
@@ -1183,68 +1219,43 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             let stickerBuffer;
 
             if (isAnimated) {
-              // ── ANIMATED path: FFmpeg to WebP ──
+              // ── ANIMATED path (tanpa audio): FFmpeg ke WebP valid ──
               const tmpId = randomBytes(6).toString('hex');
               const mimeType = (isDirectVideo || isQuotedVideo)
                 ? (msg.message?.videoMessage?.mimetype || targetMediaMsg.message?.videoMessage?.mimetype || 'video/mp4')
                 : 'image/gif';
               const ext = mimeType.includes('webm') ? '.webm' : mimeType.includes('gif') ? '.gif' : '.mp4';
-              
+
               const tmpInFull = path.resolve(tmpdir(), `7ai_in_${tmpId}${ext}`);
               const tmpOut    = path.resolve(tmpdir(), `7ai_out_${tmpId}.webp`);
 
               await writeFile(tmpInFull, mediaBuffer);
 
-              await new Promise((resolve, reject) => {
-                ffmpeg()
-                  .input(tmpInFull)
-                  .inputOptions(isAnimated && !mimeType.includes('gif') ? ['-t', '10'] : [])
-                  .outputOptions([
-                    '-vcodec', 'libwebp',
-                    '-vf', 'fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-                    '-loop', '0',
-                    '-preset', 'default',
-                    '-an',
-                    '-vsync', '0',
-                    '-s', '512:512'
-                  ])
-                  .output(tmpOut)
-                  .on('end', resolve)
-                  .on('error', reject)
-                  .run();
-              });
+              try {
+                await new Promise((resolve, reject) => {
+                  ffmpeg()
+                    .input(tmpInFull)
+                    .outputOptions([
+                      '-t', '10',
+                      '-vcodec', 'libwebp',
+                      '-vf', 'fps=10,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+                      '-q:v', '60',
+                      '-loop', '0',
+                      '-preset', 'default',
+                      '-an'
+                    ])
+                    .output(tmpOut)
+                    .on('end', resolve)
+                    .on('error', reject)
+                    .run();
+                });
 
-              const rawWebp = await readFile(tmpOut);
-              stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
-
-              // Ekstraksi audio jika dari video
-              if (!audioBuffer && (isDirectVideo || isQuotedVideo)) {
-                const tmpAudio = path.resolve(tmpdir(), `7ai_aud_${tmpId}.mp3`);
-                try {
-                  await new Promise((resolve, reject) => {
-                    ffmpeg(tmpInFull)
-                      .outputOptions([
-                        '-vn',
-                        '-c:a', 'libmp3lame',
-                        '-b:a', '128k',
-                        '-t', '15'
-                      ])
-                      .output(tmpAudio)
-                      .on('end', resolve)
-                      .on('error', reject)
-                      .run();
-                  });
-                  audioBuffer = await readFile(tmpAudio);
-                  try { await unlink(tmpAudio); } catch {}
-                } catch (audioErr) {
-                  console.log(`[STICKER AUDIO] Video tanpa audio:`, audioErr.message);
-                }
+                const rawWebp = await readFile(tmpOut);
+                stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
+              } finally {
+                try { await unlink(tmpInFull); } catch {}
+                try { await unlink(tmpOut); } catch {}
               }
-
-              // Cleanup temp files
-              try { await unlink(tmpInFull); } catch {}
-              try { await unlink(tmpOut); } catch {}
-
             } else {
               // ── STATIC path: Sharp clean resize + EXIF Metadata Paket Stiker ──
               const rawWebp = await sharp(mediaBuffer)
@@ -1255,18 +1266,8 @@ ${CONFIG.COPYRIGHT.TEXT}`;
               stickerBuffer = addExifMetadata(rawWebp, 'KaProject Labs', '7AI');
             }
 
-            // 1. Kirim Stiker (Statis atau Animasi)
+            // Kirim Stiker biasa (Statis atau Animasi tanpa audio)
             await sock.sendMessage(chatId, { sticker: stickerBuffer }, { quoted: msg });
-
-            // 2. Jika ada rekaman suara/audio, kirim suara stikernya (PTT Voice Note)
-            if (audioBuffer && audioBuffer.length > 500) {
-              await sock.sendMessage(chatId, {
-                audio: audioBuffer,
-                mimetype: 'audio/mp4',
-                ptt: true
-              }, { quoted: msg });
-              console.log(`🔊 [STICKER-AUDIO] Audio stiker berhasil dikirim untuk ${pushName}`);
-            }
 
             console.log(`🎨 [STICKER] Berhasil dikirim (${(stickerBuffer.length / 1024).toFixed(1)} KB) untuk ${pushName} (${senderPhone})`);
 
@@ -2764,16 +2765,52 @@ ${CONFIG.COPYRIGHT.TEXT}`;
         case 'ping':
         case 'status': {
           const uptimeSec = Math.floor((Date.now() - botStartedAt) / 1000);
-          const hours = Math.floor(uptimeSec / 3600);
+          const days = Math.floor(uptimeSec / 86400);
+          const hours = Math.floor((uptimeSec % 86400) / 3600);
           const mins = Math.floor((uptimeSec % 3600) / 60);
           const secs = uptimeSec % 60;
-          const memMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+          const uptimeLabel = days > 0 ? `${days}h ${hours}j ${mins}m ${secs}d` : `${hours}j ${mins}m ${secs}d`;
+
+          const mem = process.memoryUsage();
+          const rssMb = (mem.rss / (1024 * 1024)).toFixed(1);
+          const heapUsedMb = (mem.heapUsed / (1024 * 1024)).toFixed(1);
+          const totalRamGb = (osTotalmem() / (1024 ** 3)).toFixed(2);
+          const usedRamGb = ((osTotalmem() - osFreemem()) / (1024 ** 3)).toFixed(2);
+          const ramPct = (((osTotalmem() - osFreemem()) / osTotalmem()) * 100).toFixed(0);
+          const cpuList = osCpus();
+          const cpuModel = cpuList[0]?.model?.trim() || 'Unknown CPU';
+          const cpuCores = cpuList.length;
+          const loads = osLoadavg().map((v) => v.toFixed(2)).join(', ');
+
           const dbStats = await db.getDatabaseStats();
           const cacheStats = msgRetryCounterCache.getStatsSummary();
           const runtimeLabel = (globalThis as any).Bun ? `Bun ${(globalThis as any).Bun.version}` : `Node ${process.version}`;
+          const wsState = activeSock?.ws?.readyState === 1 ? '🟢 Terhubung' : '🟡 Reconnecting';
 
           await sock.sendMessage(chatId, {
-            text: `🟢 *STATUS BOT 7AI*\n────────────────────────────\n• Runtime: *${runtimeLabel}*\n• Uptime: *${hours}j ${mins}m ${secs}d*\n• Memori RSS: *${memMb} MB*\n• Database Cache: *${dbStats.cacheActive ? 'Aktif' : 'Cold'}*\n• Users Tersimpan: *${dbStats.usersCount}*\n• Grup Terdaftar: *${dbStats.registeredGroupsCount}*\n• Catatan Grup: *${dbStats.notesCount}*\n• Runtime Cache Keys: *${cacheStats.keys}* (restored: ${cacheStats.restoredOnBoot})`
+            text:
+`🟢 *STATUS & DETAIL SISTEM 7AI*
+────────────────────────────
+🌐 *Website Resmi:* https://7ai-bot.aviham.web.id
+📡 *Koneksi WA:* ${wsState}
+⏱️ *Uptime Bot:* ${uptimeLabel}
+⚙️ *Runtime:* ${runtimeLabel}
+
+🖥️ *DETAIL SISTEM SERVER*
+• Hostname: *${osHostname()}*
+• OS / Arch: *${osPlatform()} (${osArch()})*
+• Kernel: *${osRelease()}*
+• CPU: *${cpuModel}* (${cpuCores} Core)
+• Load Avg: *${loads}*
+• RAM Server: *${usedRamGb} / ${totalRamGb} GB* (${ramPct}%)
+• Memori Bot: *${rssMb} MB RSS* | *${heapUsedMb} MB Heap*
+
+💾 *DATABASE & CACHE*
+• DB Cache: *${dbStats.cacheActive ? 'Aktif' : 'Cold'}*
+• Users Tersimpan: *${dbStats.usersCount}*
+• Grup Terdaftar: *${dbStats.registeredGroupsCount}*
+• Catatan Grup: *${dbStats.notesCount}*
+• Runtime Cache: *${cacheStats.keys} keys* (restored: ${cacheStats.restoredOnBoot})`
           }, { quoted: msg });
           break;
         }
