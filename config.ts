@@ -17,21 +17,32 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data
 const CACHE_DIR = path.resolve(process.env.CACHE_DIR || path.join(DATA_DIR, 'cache'));
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(__dirname, 'baileys_auth'));
 
+const WEBSITE_URL = (process.env.WEBSITE_URL || 'https://7ai-bot.aviham.web.id').replace(/\/+$/, '');
+const COPYRIGHT_TEXT = '© 2026 Ahmad Ilham Kurniawan, KaProject Labs, Mugaru.DEV-404-NEW • Released under GPL-3.0';
+
 export const CONFIG = {
+  WEBSITE_URL,
+
   // Copyright & Licensing
   COPYRIGHT: {
     AUTHOR: 'Ahmad Ilham Kurniawan, KaProject Labs, Mugaru.DEV-404-NEW',
     YEAR: '2026',
     LICENSE: 'GPL-3.0',
-    TEXT: '© 2026 Ahmad Ilham Kurniawan, KaProject Labs, Mugaru.DEV-404-NEW • Released under GPL-3.0'
+    TEXT: COPYRIGHT_TEXT,
+    FOOTER: `🌐 ${WEBSITE_URL}\n${COPYRIGHT_TEXT}`
   },
 
-  // AI Service Configuration - Model set to gpt-oss-20b
+  // AI Service Configuration - Primary: Groq (openai/gpt-oss-20b), Fallback: NVIDIA NIM (thinkingmachines/inkling-2-mini)
   AI: {
     BASE_URL: process.env.AI_BASE_URL || 'https://api.groq.com/openai/v1',
-    MODEL: 'openai/gpt-oss-20b',
+    MODEL: process.env.AI_MODEL || 'openai/gpt-oss-20b',
     API_KEY_1: process.env.AI_API_KEY_1 || '',
     API_KEY_2: process.env.AI_API_KEY_2 || '',
+    NVIDIA: {
+      BASE_URL: process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1',
+      MODEL: process.env.NVIDIA_MODEL || 'thinkingmachines/inkling-2-mini',
+      API_KEY: process.env.NVIDIA_API_KEY || ''
+    },
     SYSTEM_PROMPT: `Kamu adalah 7A Intelligence (7AI), sebuah asisten AI kelas interaktif, cerdas, ramah, dan mendidik khusus untuk keluarga besar Kelas 7A (SMP) dan grup mitra. 
 Tugasmu adalah:
 1. Membantu siswa dalam belajar, menjawab pertanyaan materi pelajaran (Matematika, IPA, IPS, Bahasa Indonesia, Bahasa Inggris, dll) dengan cara yang mudah dimengerti, sistematis, dan sabar.

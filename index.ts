@@ -158,6 +158,29 @@ const spamTrackMap = new Map();
 // In-Memory flood tracker for group guardian (JID -> { count, windowStart })
 const floodTrackMap = new Map();
 
+// In-Memory sticker spam tracker (key: `${chatId}_${jid}` -> { count, windowStart })
+const stickerSpamTrackMap = new Map();
+
+// Basic toxic word filter (school-appropriate Indonesian list)
+const TOXIC_REGEX = /\b(anjing|anjir|bangsat|kontol|memek|ngentot|babi|tolol|goblok|idiot|bajingan|kampret|pantek|jancok|jancuk|tai|fuck|shit|bitch|asshole)\b/i;
+
+// Ensure every outgoing text response includes website link + existing copyright
+function withResponseFooter(text: string): string {
+  if (!text || typeof text !== 'string') return text;
+  const hasWebsite = text.includes(CONFIG.WEBSITE_URL);
+  const hasCopyright = text.includes(CONFIG.COPYRIGHT.TEXT);
+  if (hasWebsite && hasCopyright) return text;
+
+  const missingLines: string[] = [];
+  if (!hasWebsite) missingLines.push(`🌐 ${CONFIG.WEBSITE_URL}`);
+  if (!hasCopyright) missingLines.push(CONFIG.COPYRIGHT.TEXT);
+
+  const divider = text.includes('────────────────────────────') && text.endsWith(CONFIG.COPYRIGHT.TEXT)
+    ? '\n'
+    : '\n\n────────────────────────────\n';
+  return `${text.trimEnd()}${divider}${missingLines.join('\n')}`;
+}
+
 // ============================================================
 // LINK DETECTION REGEX
 // ============================================================
@@ -166,7 +189,7 @@ const LINK_REGEX = /https?:\/\/[^\s]+|www\.[^\s]+|chat\.whatsapp\.com\/[^\s]+/i;
 // ============================================================
 // ANTI-SPAM CHECK (Rate limiter for commands)
 // ============================================================
-function checkAntiSpam(jid) {
+function checkAntiSpam(jid: string, cooldownMs = CONFIG.ANTI_SPAM.COOLDOWN_MS) {
   const now = Date.now();
   let track = spamTrackMap.get(jid);
   if (!track) {
@@ -185,11 +208,23 @@ function checkAntiSpam(jid) {
   }
   track.count++;
   if (track.count > CONFIG.ANTI_SPAM.MAX_MESSAGES_PER_WINDOW) {
-    track.cooldownUntil = now + CONFIG.ANTI_SPAM.COOLDOWN_MS;
-    const remainingSec = Math.ceil(CONFIG.ANTI_SPAM.COOLDOWN_MS / 1000);
+    track.cooldownUntil = now + cooldownMs;
+    const remainingSec = Math.ceil(cooldownMs / 1000);
     return { isSpam: true, remainingSec, triggerCooldown: true };
   }
   return { isSpam: false };
+}
+
+function checkStickerSpam(chatId: string, jid: string, maxPerWindow = 4, windowMs = 8000): boolean {
+  const key = `${chatId}_${jid}`;
+  const now = Date.now();
+  let track = stickerSpamTrackMap.get(key);
+  if (!track || now - track.windowStart > windowMs) {
+    stickerSpamTrackMap.set(key, { count: 1, windowStart: now });
+    return false;
+  }
+  track.count++;
+  return track.count > maxPerWindow;
 }
 
 // ============================================================
@@ -337,19 +372,23 @@ https://www.gnu.org/licenses/gpl-3.0.html
 // ============================================================
 // SETTINGS LABELS
 // ============================================================
-const SETTING_LABELS = {
-  antiSpam: { label: 'Anti-Spam Pesan Cepat', icon: '⚡' },
-  antiLink: { label: 'Anti-Link (Blokir URL)', icon: '🔗' },
-  welcomeMsg: { label: 'Pesan Sambutan Member Baru', icon: '👋' },
-  gameMode: { label: 'Mode Game (Kuis, UNO, dll)', icon: '🎮' },
-  aiMode: { label: 'Mode AI Chat (!ai)', icon: '🤖' },
-  autoRead: { label: 'Auto Read (Centang Biru Otomatis)', icon: '📖' },
-  groupGuard: { label: 'Group Guardian (Anti-Flood)', icon: '🛡️' },
-  maxWarns: { label: 'Batas Peringatan (1-10)', icon: '⚠️' },
-  antiForward: { label: 'Anti-Forward Pesan', icon: '🚫' },
-  antiStickerSpam: { label: 'Anti-Spam Sticker', icon: '🎭' },
-  logActivity: { label: 'Log Aktivitas Grup', icon: '📋' },
-  levelNotif: { label: 'Notifikasi Naik Level Poin', icon: '🏆' }
+const SETTING_LABELS: Record<string, { label: string; icon: string; type?: 'bool' | 'number'; min?: number; max?: number; unit?: string }> = {
+  antiSpam: { label: 'Anti-Spam Pesan Cepat', icon: '⚡', type: 'bool' },
+  cooldownSec: { label: 'Cooldown Anti-Spam (detik)', icon: '⏱️', type: 'number', min: 1, max: 60, unit: 'detik' },
+  antiLink: { label: 'Anti-Link (Blokir URL)', icon: '🔗', type: 'bool' },
+  antiForward: { label: 'Anti-Forward Pesan', icon: '🚫', type: 'bool' },
+  antiStickerSpam: { label: 'Anti-Spam Sticker', icon: '🎭', type: 'bool' },
+  antiToxic: { label: 'Filter Kata Kasar Otomatis', icon: '🧼', type: 'bool' },
+  welcomeMsg: { label: 'Pesan Sambutan Member Baru', icon: '👋', type: 'bool' },
+  goodbyeMsg: { label: 'Pesan Perpisahan Member Keluar', icon: '🫡', type: 'bool' },
+  gameMode: { label: 'Mode Game (Kuis, UNO, dll)', icon: '🎮', type: 'bool' },
+  aiMode: { label: 'Mode AI Chat (!ai & !ringkas)', icon: '🤖', type: 'bool' },
+  autoRead: { label: 'Auto Read (Centang Biru Otomatis)', icon: '📖', type: 'bool' },
+  groupGuard: { label: 'Group Guardian (Anti-Flood)', icon: '🛡️', type: 'bool' },
+  maxWarns: { label: 'Batas Peringatan (1-10)', icon: '⚠️', type: 'number', min: 1, max: 10, unit: 'x' },
+  logActivity: { label: 'Log Aktivitas Grup', icon: '📋', type: 'bool' },
+  levelNotif: { label: 'Notifikasi Naik Level Poin', icon: '🏆', type: 'bool' },
+  maintenanceMode: { label: 'Mode Maintenance (Hanya Admin)', icon: '🛠️', type: 'bool' }
 };
 
 // ============================================================
@@ -408,6 +447,16 @@ async function startBot() {
     keepAliveIntervalMs: 25000,
     markOnlineOnConnect: false
   });
+
+  // Automatically append website link & existing copyright to every outgoing text response
+  const rawSendMessage = sock.sendMessage.bind(sock);
+  sock.sendMessage = ((jid: any, content: any, options?: any) => {
+    if (content && typeof content === 'object' && typeof content.text === 'string' && content.text.trim().length > 0) {
+      content = { ...content, text: withResponseFooter(content.text) };
+    }
+    return rawSendMessage(jid, content, options);
+  }) as typeof sock.sendMessage;
+
   activeSock = sock;
 
   // Listen for inbound native WhatsApp sound stickers (field 134)
@@ -543,21 +592,20 @@ async function startBot() {
       if (!isRegistered) return;
 
       const settings = await db.getChatSettings(id);
-      if (!settings.welcomeMsg) return;
 
-      if (action === 'add') {
+      if (action === 'add' && settings.welcomeMsg) {
         for (const participant of participants) {
           const jid = typeof participant === 'string' ? participant : participant.id;
           try {
             await sock.sendMessage(id, {
-              text: `👋 *Selamat Datang di Grup Kelas 7A!* 🎉\n\nHalo @${jid.split('@')[0]}! Kami senang kamu bergabung.\n\n🤖 Ketik *!menu* untuk melihat semua fitur bot 7AI.\n📚 Semangat belajar bersama kelas 7A!\n\n${CONFIG.COPYRIGHT.TEXT}`,
+              text: `👋 *Selamat Datang di Grup Kelas 7A!* 🎉\n\nHalo @${jid.split('@')[0]}! Kami senang kamu bergabung.\n\n🤖 Ketik *!menu* untuk melihat semua fitur bot 7AI.\n📚 Semangat belajar bersama kelas 7A!`,
               mentions: [jid]
             });
           } catch (e: any) { console.warn(`[WELCOME] Gagal kirim welcome ke ${jid}:`, e?.message || e); }
         }
       }
 
-      if (action === 'remove') {
+      if (action === 'remove' && settings.goodbyeMsg) {
         for (const participant of participants) {
           const jid = typeof participant === 'string' ? participant : participant.id;
           try {
@@ -627,26 +675,31 @@ async function startBot() {
         }
       }
 
+      // Load effective settings once per message
+      const chatSettings = isGroup
+        ? await db.getChatSettings(chatId)
+        : { ...db.DEFAULT_GROUP_SETTINGS, ...((await db.getConfig()).settings || {}) };
+
       // Auto-read (centang biru)
-      if (isGroup) {
-        const settings = await db.getChatSettings(chatId);
-        if (settings.autoRead) {
-          await sock.readMessages([msg.key]);
-        }
+      if (isGroup && chatSettings.autoRead) {
+        await sock.readMessages([msg.key]);
       }
 
       // ============================================================
-      // ANTI-SPAM (Rate Limiter)
+      // ANTI-SPAM (Rate Limiter - respects antiSpam & cooldownSec)
       // ============================================================
-      const spamStatus = checkAntiSpam(senderJid);
-      if (spamStatus.isSpam) {
-        if (spamStatus.triggerCooldown) {
-          console.warn(`⚠️ [ANTI-SPAM] ${pushName} (${senderPhone}) kena cooldown.`);
-          await sock.sendMessage(chatId, {
-            text: `⚠️ *[ANTI-SPAM 7AI]* Pesan terlalu cepat! Tunggu *${spamStatus.remainingSec} detik* dulu ya.`
-          }, { quoted: msg });
+      if (chatSettings.antiSpam) {
+        const cooldownMs = Math.max(1, Number(chatSettings.cooldownSec) || 5) * 1000;
+        const spamStatus = checkAntiSpam(senderJid, cooldownMs);
+        if (spamStatus.isSpam) {
+          if (spamStatus.triggerCooldown) {
+            console.warn(`⚠️ [ANTI-SPAM] ${pushName} (${senderPhone}) kena cooldown ${spamStatus.remainingSec}s.`);
+            await sock.sendMessage(chatId, {
+              text: `⚠️ *[ANTI-SPAM 7AI]* Pesan terlalu cepat! Tunggu *${spamStatus.remainingSec} detik* dulu ya.`
+            }, { quoted: msg });
+          }
+          return;
         }
-        return;
       }
 
       // Check / Create User Record
@@ -670,16 +723,50 @@ async function startBot() {
       }
 
       // ============================================================
-      // GROUP GUARDIAN: ANTI-LINK & ANTI-FLOOD (before command check)
+      // GROUP GUARDIAN: ANTI-LINK, ANTI-TOXIC, ANTI-STICKER-SPAM & ANTI-FLOOD
       // ============================================================
-      if (isGroup && body && !body.startsWith(CONFIG.BOT.PREFIX)) {
-        const settings = await db.getChatSettings(chatId);
+      if (isGroup && !body.startsWith(CONFIG.BOT.PREFIX)) {
         const isAdmin = await db.isUserAdmin(senderJid);
 
-        // Anti-Link (non-admin only)
-        if (settings.antiLink && !isAdmin && LINK_REGEX.test(body)) {
+        // Anti-Sticker Spam
+        if (chatSettings.antiStickerSpam && !isAdmin && messageType === 'stickerMessage') {
+          if (checkStickerSpam(chatId, senderJid)) {
+            console.warn(`🎭 [ANTI-STICKER-SPAM] ${pushName} (${senderPhone}) spam stiker.`);
+            try { await sock.sendMessage(chatId, { delete: msg.key }); } catch {}
+            await sock.sendMessage(chatId, {
+              text: `🎭 *[ANTI-SPAM STIKER]* @${senderPhone}, mohon jangan spam stiker ya! 🙏`,
+              mentions: [senderJid]
+            });
+            return;
+          }
+        }
+
+        // Anti-Toxic (non-admin only)
+        if (body && chatSettings.antiToxic && !isAdmin && TOXIC_REGEX.test(body)) {
           const warnCount = await db.addWarning(chatId, senderJid);
-          const maxWarns = settings.maxWarns || 3;
+          const maxWarns = chatSettings.maxWarns || 3;
+          console.warn(`🧼 [ANTI-TOXIC] ${pushName} (${senderPhone}) berkata kasar. Peringatan ${warnCount}/${maxWarns}`);
+          try { await sock.sendMessage(chatId, { delete: msg.key }); } catch {}
+          if (warnCount >= maxWarns) {
+            await db.updateUser(senderJid, { isBanned: true });
+            await db.resetWarnings(chatId, senderJid);
+            await sock.sendMessage(chatId, {
+              text: `🚫 *@${senderPhone} diblokir dari bot 7AI!*\nMelampaui batas peringatan (${maxWarns}x) karena berkata kasar berulang.`,
+              mentions: [senderJid]
+            });
+          } else {
+            await sock.sendMessage(chatId, {
+              text: `🧼 *[FILTER KATA 7AI]* @${senderPhone}, mohon gunakan bahasa yang sopan di grup!\n*Peringatan: ${warnCount}/${maxWarns}*`,
+              mentions: [senderJid]
+            });
+          }
+          return;
+        }
+
+        // Anti-Link (non-admin only)
+        if (body && chatSettings.antiLink && !isAdmin && LINK_REGEX.test(body)) {
+          const warnCount = await db.addWarning(chatId, senderJid);
+          const maxWarns = chatSettings.maxWarns || 3;
           console.warn(`🔗 [ANTI-LINK] ${pushName} (${senderPhone}) mengirim link. Peringatan ${warnCount}/${maxWarns}`);
 
           try { await sock.sendMessage(chatId, { delete: msg.key }); } catch {}
@@ -701,7 +788,7 @@ async function startBot() {
         }
 
         // Anti-Flood (Group Guardian)
-        if (settings.groupGuard && !isAdmin) {
+        if (body && chatSettings.groupGuard && !isAdmin) {
           const isFlooding = checkFlood(senderJid, 8, 6000);
           if (isFlooding) {
             console.warn(`🌊 [ANTI-FLOOD] ${pushName} (${senderPhone}) terdeteksi flood!`);
@@ -714,7 +801,7 @@ async function startBot() {
         }
 
         // Anti-Forward check
-        if (settings.antiForward && !isAdmin) {
+        if (chatSettings.antiForward && !isAdmin) {
           const isForwarded = msg.message?.extendedTextMessage?.contextInfo?.isForwarded ||
             msg.message?.imageMessage?.contextInfo?.isForwarded ||
             msg.message?.videoMessage?.contextInfo?.isForwarded;
@@ -827,6 +914,37 @@ async function startBot() {
 
       console.log(`⚡ [CMD] !${command} | Param: "${fullText}" | Oleh: ${pushName} (${senderPhone} | ${roleLabel})`);
 
+      if (chatSettings.logActivity) {
+        console.log(`📋 [ACTIVITY] ${getLogTimestamp()} | ${chatId} | ${pushName} (${senderPhone}) -> !${command} ${fullText}`.trim());
+      }
+
+      // Maintenance mode gate (only Admin/Officer can run commands)
+      if (chatSettings.maintenanceMode && command !== 'login' && command !== 'status' && command !== 'ping') {
+        const canBypass = await db.isUserOfficerOrAdmin(senderJid);
+        if (!canBypass) {
+          await sock.sendMessage(chatId, {
+            text: `🛠️ *MODE MAINTENANCE AKTIF*\n\nBot sementara hanya dapat digunakan oleh Admin/Officer. Silakan coba lagi nanti!`
+          }, { quoted: msg });
+          return;
+        }
+      }
+
+      // Enforce aiMode & gameMode settings
+      const AI_COMMANDS = ['ai', 'tanya', 'ringkas', 'summarize'];
+      if (AI_COMMANDS.includes(command) && !chatSettings.aiMode) {
+        await sock.sendMessage(chatId, {
+          text: `🤖 *Mode AI sedang dinonaktifkan* di chat ini.\nAdmin/Officer dapat mengaktifkan dengan \`!setting aiMode on\`.`
+        }, { quoted: msg });
+        return;
+      }
+      const GAME_COMMANDS = ['kuis', 'tebakkata', 'tebakangka', 'catur', 'chess', 'uno', 'tod', 'truth', 'dare'];
+      if (GAME_COMMANDS.includes(command) && !chatSettings.gameMode) {
+        await sock.sendMessage(chatId, {
+          text: `🎮 *Mode Game sedang dinonaktifkan* di chat ini.\nAdmin/Officer dapat mengaktifkan dengan \`!setting gameMode on\`.`
+        }, { quoted: msg });
+        return;
+      }
+
       // Japri-only commands
       const JAPRI_ONLY_COMMANDS = ['login', 'claimvip', 'buyvip', 'profile', 'poin', 'me', 'broadcast', 'bc'];
       if (isGroup && JAPRI_ONLY_COMMANDS.includes(command)) {
@@ -865,6 +983,9 @@ Halo, *${pushName}*! 👋
 ────────────────────────────
 🤖 *AI & UTILITAS*
 • \`!ai <pertanyaan>\` : Tanya AI (${CONFIG.AI.MODEL})
+• \`!ringkas <teks>\` : Ringkas materi pelajaran jadi poin penting
+• \`!aimodel\` : Cek status provider AI (Groq + NVIDIA NIM)
+• \`!pomodoro [belajar] [istirahat]\` : Timer fokus belajar otomatis
 • \`!hitung <rumus>\` : Kalkulator cepat
 • \`!motivasi\` / \`!animequote\` : Kata mutiara & motivasi
 • \`!zodiak <nama>\` : Cek karakter zodiak & tips belajar
@@ -2138,7 +2259,7 @@ ${CONFIG.COPYRIGHT.TEXT}`;
         }
 
         // ----------------------------------------------------------
-        // SETTINGS PANEL
+        // SETTINGS PANEL (Case-insensitive key lookup + numeric/bool support)
         // ----------------------------------------------------------
         case 'setting':
         case 'settings':
@@ -2149,22 +2270,25 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             return;
           }
 
-          const sub = (args[0] || '').toLowerCase();
+          const rawSub = (args[0] || '').trim();
+          const sub = rawSub.toLowerCase();
           const targetId = isGroup ? chatId : null;
 
           if (!sub || sub === 'panel' || sub === 'lihat' || sub === 'view') {
-            const s = isGroup ? await db.getChatSettings(chatId) : await db.getConfig().then(c => c.settings || db.DEFAULT_GROUP_SETTINGS);
+            const s = isGroup
+              ? await db.getChatSettings(chatId)
+              : { ...db.DEFAULT_GROUP_SETTINGS, ...((await db.getConfig()).settings || {}) };
             const rows = Object.entries(SETTING_LABELS).map(([key, meta]) => {
               const val = s[key];
               let display;
-              if (typeof val === 'boolean') display = val ? '✅ AKTIF' : '❌ NONAKTIF';
-              else if (key === 'maxWarns') display = `⚠️ ${val || 3}x`;
-              else display = val !== undefined ? String(val) : '—';
+              if (meta.type === 'number') display = `🔢 ${val ?? db.DEFAULT_GROUP_SETTINGS[key]}${meta.unit ? ` ${meta.unit}` : ''}`;
+              else if (typeof val === 'boolean') display = val ? '✅ AKTIF' : '❌ NONAKTIF';
+              else display = val !== undefined ? String(val) : '❌ NONAKTIF';
               return `${meta.icon} *${meta.label}*\n   └ Status: ${display}  |  Key: \`${key}\``;
             }).join('\n\n');
 
             await sock.sendMessage(chatId, {
-              text: `⚙️ *PANEL PENGATURAN 7AI*\n${isGroup ? `🏘️ Grup: ${chatId.split('@')[0]}` : '🌐 Pengaturan Global'}\n────────────────────────────\n${rows}\n────────────────────────────\n📝 *Cara ubah:*\n• \`!setting <key> on/off\`\n• \`!setting maxWarns 5\`\n• \`!setting reset\` (reset semua default)\n\n*Contoh:*\n\`!setting antiLink on\`\n\`!setting welcomeMsg off\``
+              text: `⚙️ *PANEL PENGATURAN 7AI*\n${isGroup ? `🏘️ Grup: ${chatId.split('@')[0]}` : '🌐 Pengaturan Global'}\n────────────────────────────\n${rows}\n────────────────────────────\n📝 *Cara ubah:*\n• \`!setting <key> on/off\`\n• \`!setting <key>\` (toggle otomatis)\n• \`!setting maxWarns 5\`\n• \`!setting cooldownSec 8\`\n• \`!setting reset\` (reset semua default)\n\n*Contoh:*\n\`!setting antiLink on\`\n\`!setting antiToxic on\`\n\`!setting maintenanceMode off\``
             }, { quoted: msg });
             return;
           }
@@ -2179,48 +2303,58 @@ ${CONFIG.COPYRIGHT.TEXT}`;
             return;
           }
 
-          // Toggle or set a specific setting key
-          const settingKey = sub;
+          // Match setting key case-insensitively (FIX: previously lowercasing broke all camelCase keys!)
+          const settingKey = Object.keys(SETTING_LABELS).find((k) => k.toLowerCase() === sub);
           const valueArg = (args[1] || '').toLowerCase();
 
-          if (!SETTING_LABELS[settingKey]) {
+          if (!settingKey) {
             await sock.sendMessage(chatId, {
-              text: `❌ Key pengaturan *"${settingKey}"* tidak dikenal.\nKetik \`!setting\` untuk melihat daftar key yang valid.`
+              text: `❌ Key pengaturan *"${rawSub}"* tidak dikenal.\nKetik \`!setting\` untuk melihat daftar key yang valid.`
             }, { quoted: msg });
             return;
           }
 
-          if (settingKey === 'maxWarns') {
+          const meta = SETTING_LABELS[settingKey];
+
+          // Numeric setting (maxWarns, cooldownSec)
+          if (meta.type === 'number') {
+            const minVal = meta.min ?? 1;
+            const maxVal = meta.max ?? 100;
             const newVal = parseInt(valueArg, 10);
-            if (isNaN(newVal) || newVal < 1 || newVal > 10) {
-              await sock.sendMessage(chatId, { text: `⚠️ Nilai maxWarns harus antara 1-10. Contoh: \`!setting maxWarns 3\`` }, { quoted: msg });
+            if (isNaN(newVal) || newVal < minVal || newVal > maxVal) {
+              await sock.sendMessage(chatId, {
+                text: `⚠️ Nilai \`${settingKey}\` harus antara *${minVal}-${maxVal}*.\nContoh: \`!setting ${settingKey} ${minVal === 1 ? Math.min(5, maxVal) : minVal}\``
+              }, { quoted: msg });
               return;
             }
-            const patch = { maxWarns: newVal };
+            const patch = { [settingKey]: newVal };
             if (isGroup) await db.updateChatSettings(chatId, patch);
             else await db.updateGlobalSettings(patch);
-            await sock.sendMessage(chatId, { text: `✅ *${SETTING_LABELS.maxWarns.icon} ${SETTING_LABELS.maxWarns.label}* diubah ke *${newVal}x peringatan*.` }, { quoted: msg });
+            console.log(`⚙️ [SETTING] ${pushName} ubah ${settingKey} → ${newVal} di ${targetId || 'global'}`);
+            await sock.sendMessage(chatId, {
+              text: `✅ *${meta.icon} ${meta.label}* diubah ke *${newVal}${meta.unit ? ` ${meta.unit}` : ''}*.`
+            }, { quoted: msg });
             return;
           }
 
           // Boolean toggle
           let newBoolVal;
-          if (valueArg === 'on' || valueArg === 'aktif' || valueArg === 'ya' || valueArg === '1') newBoolVal = true;
-          else if (valueArg === 'off' || valueArg === 'nonaktif' || valueArg === 'tidak' || valueArg === '0') newBoolVal = false;
+          if (valueArg === 'on' || valueArg === 'aktif' || valueArg === 'ya' || valueArg === '1' || valueArg === 'true') newBoolVal = true;
+          else if (valueArg === 'off' || valueArg === 'nonaktif' || valueArg === 'tidak' || valueArg === '0' || valueArg === 'false') newBoolVal = false;
           else {
-            // Toggle current value
-            const curSettings = isGroup ? await db.getChatSettings(chatId) : await db.getConfig().then(c => c.settings || db.DEFAULT_GROUP_SETTINGS);
-            newBoolVal = !curSettings[settingKey];
+            const curSettings = isGroup
+              ? await db.getChatSettings(chatId)
+              : { ...db.DEFAULT_GROUP_SETTINGS, ...((await db.getConfig()).settings || {}) };
+            newBoolVal = !Boolean(curSettings[settingKey]);
           }
 
           const patch = { [settingKey]: newBoolVal };
           if (isGroup) await db.updateChatSettings(chatId, patch);
           else await db.updateGlobalSettings(patch);
 
-          const meta = SETTING_LABELS[settingKey];
           console.log(`⚙️ [SETTING] ${pushName} ubah ${settingKey} → ${newBoolVal} di ${targetId || 'global'}`);
           await sock.sendMessage(chatId, {
-            text: `✅ *${meta.icon} ${meta.label}* sekarang *${newBoolVal ? 'AKTIF ✅' : 'NONAKTIF ❌'}*`
+            text: `✅ *${meta.icon} ${meta.label}* (\`${settingKey}\`) sekarang *${newBoolVal ? 'AKTIF ✅' : 'NONAKTIF ❌'}*`
           }, { quoted: msg });
           break;
         }
@@ -2756,6 +2890,94 @@ ${CONFIG.COPYRIGHT.TEXT}`;
           } else {
             await sock.sendMessage(chatId, { text: `📝 *Perintah Catatan:*\n• \`!note add <judul> | <isi>\`\n• \`!note list\`\n• \`!note get <judul>\`\n• \`!note del <judul>\`` }, { quoted: msg });
           }
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // NEW: AI SUMMARIZER (!ringkas / !summarize)
+        // ----------------------------------------------------------
+        case 'ringkas':
+        case 'summarize': {
+          const quotedText = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.conversation
+            || msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.extendedTextMessage?.text
+            || '';
+          const sourceText = fullText || quotedText;
+          if (!sourceText || sourceText.length < 20) {
+            await sock.sendMessage(chatId, {
+              text: `⚠️ Masukkan atau reply teks yang ingin diringkas!\nContoh: \`!ringkas <paragraf materi>\``
+            }, { quoted: msg });
+            break;
+          }
+
+          const maxLimit = await db.getUserMaxAiLimit(senderJid);
+          if (user.aiUsedToday >= maxLimit) {
+            await sock.sendMessage(chatId, {
+              text: `🚫 Limit AI hari ini sudah habis (*${user.aiUsedToday}/${maxLimit}*). Reset otomatis jam 00:00 WIB.`
+            }, { quoted: msg });
+            break;
+          }
+
+          await sock.sendMessage(chatId, { text: `⏳ *Meringkas teks dengan 7AI...*` }, { quoted: msg });
+          const summaryPrompt = `Ringkas teks berikut dalam bahasa Indonesia menjadi 3-6 poin penting yang mudah dipahami siswa SMP, singkat dan jelas:\n\n${sourceText}`;
+          const summary = await aiService.askAI(summaryPrompt, user);
+          const currentUsage = await db.incrementAiUsage(senderJid);
+          const remainingLimit = maxLimit === Infinity ? 'Unlimited (∞)' : Math.max(0, maxLimit - currentUsage);
+
+          await sock.sendMessage(chatId, {
+            text: `📝 *RINGKASAN 7AI*\n────────────────────────────\n${summary}\n\n📊 Sisa Kuota: *${remainingLimit}*`
+          }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // NEW: AI PROVIDER STATUS (!aimodel / !provider)
+        // ----------------------------------------------------------
+        case 'aimodel':
+        case 'provider': {
+          const p = aiService.getProviderSummary();
+          await sock.sendMessage(chatId, {
+            text:
+`🤖 *STATUS PROVIDER AI 7AI*
+────────────────────────────
+1️⃣ *Primary — ${p.primary.name}*
+• Model: \`${p.primary.model}\`
+• Endpoint: \`${p.primary.baseUrl}\`
+• API Key Aktif: *${p.primary.keysConfigured} key*
+
+2️⃣ *Fallback — ${p.fallback.name}*
+• Model: \`${p.fallback.model}\`
+• Endpoint: \`${p.fallback.baseUrl}\`
+• API Key Aktif: *${p.fallback.keysConfigured} key*
+
+📡 *Terakhir Dipakai:* ${p.lastUsedProvider}`
+          }, { quoted: msg });
+          break;
+        }
+
+        // ----------------------------------------------------------
+        // NEW: POMODORO STUDY TIMER (!pomodoro [belajar] [istirahat])
+        // ----------------------------------------------------------
+        case 'pomodoro': {
+          const studyMins = Math.min(120, Math.max(1, parseInt(args[0] || '25', 10) || 25));
+          const breakMins = Math.min(60, Math.max(1, parseInt(args[1] || '5', 10) || 5));
+          const now = Date.now();
+          const studyEnd = now + studyMins * 60 * 1000;
+          const breakEnd = studyEnd + breakMins * 60 * 1000;
+
+          await db.addReminder(senderJid, chatId, `🍅 Sesi belajar Pomodoro (${studyMins} menit) selesai! Waktunya istirahat ${breakMins} menit.`, studyEnd);
+          await db.addReminder(senderJid, chatId, `✅ Istirahat (${breakMins} menit) selesai! Siap lanjut sesi belajar berikutnya?`, breakEnd);
+
+          await sock.sendMessage(chatId, {
+            text:
+`🍅 *POMODORO DIMULAI!*
+────────────────────────────
+• Fokus Belajar: *${studyMins} menit*
+• Istirahat: *${breakMins} menit*
+• Mulai Istirahat: *${formatJakartaTime(new Date(studyEnd))}*
+• Selesai Total: *${formatJakartaTime(new Date(breakEnd))}*
+
+_Pengingat otomatis akan dikirim di chat ini!_`
+          }, { quoted: msg });
           break;
         }
 

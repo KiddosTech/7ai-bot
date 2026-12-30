@@ -156,12 +156,20 @@ async function safeReadJson<T>(filePath: string, fallback: T): Promise<T> {
 export const DEFAULT_GROUP_SETTINGS = {
   antiSpam: true,
   antiLink: true,
+  antiForward: false,
+  antiStickerSpam: false,
+  antiToxic: false,
   welcomeMsg: true,
+  goodbyeMsg: true,
   gameMode: true,
   aiMode: true,
   autoRead: false,
   groupGuard: true,
-  maxWarns: 3
+  logActivity: false,
+  levelNotif: true,
+  maintenanceMode: false,
+  maxWarns: 3,
+  cooldownSec: 5
 };
 
 // Clean Default Configurations without dummy templates
@@ -311,7 +319,7 @@ export async function updateConfig(patch) {
  */
 export async function getChatSettings(chatId) {
   const config = await getConfig();
-  const globalSet = config.settings || DEFAULT_GROUP_SETTINGS;
+  const globalSet = { ...DEFAULT_GROUP_SETTINGS, ...(config.settings || {}) };
   const custom = config.groupSettings?.[chatId] || {};
   return { ...globalSet, ...custom };
 }
@@ -322,8 +330,9 @@ export async function getChatSettings(chatId) {
 export async function updateChatSettings(chatId, patch) {
   const config = await getConfig();
   if (!config.groupSettings) config.groupSettings = {};
-  const current = config.groupSettings[chatId] || { ...DEFAULT_GROUP_SETTINGS };
-  config.groupSettings[chatId] = { ...current, ...patch };
+  const base = { ...DEFAULT_GROUP_SETTINGS, ...(config.settings || {}) };
+  const current = config.groupSettings[chatId] || {};
+  config.groupSettings[chatId] = { ...base, ...current, ...patch };
   await updateConfig({ groupSettings: config.groupSettings });
   return config.groupSettings[chatId];
 }
